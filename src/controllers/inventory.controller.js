@@ -1259,3 +1259,389 @@ exports.getScanStats = catchAsync(async (req, res, next) => {
     }
   });
 });
+
+/**
+ * Helper: extract pack multiplier from variation (e.g. "Pack of 2", "2 PACK", "2 Packs")
+ */
+const getPackMultiplier = (variation = '') => {
+  if (!variation || typeof variation !== 'string') return 1;
+  const v = variation.trim();
+  const match =
+    v.match(/(?:pack\s*of\s*|packung\s*|pack\s*|set\s*of\s*)(\d+)/i) ||
+    v.match(/(\d+)\s*(?:packs?|packung|er[- ]?pack|st[üu]ck|stk|pcs|set)\b/i);
+  if (match && match[1]) {
+    const num = parseInt(match[1], 10);
+    if (!isNaN(num) && num > 0) return num;
+  }
+  return 1;
+};
+
+const calcPhysicalUnits = (qty, variation = '') => {
+  const q = Math.max(1, Number(qty) || 1);
+  const mult = getPackMultiplier(variation);
+  if (mult <= 1) return q;
+  if (q >= mult) return q;
+  return q * mult;
+};
+
+/**
+ * Helper: parse orderDate strings like "DD.MM.YYYY" or ISO dates safely
+ */
+const parseOrderDateSafe = (dateStr) => {
+  if (!dateStr) return null;
+  if (dateStr instanceof Date && !isNaN(dateStr.getTime())) return dateStr;
+  const str = String(dateStr).trim();
+  const deMatch = str.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  if (deMatch) {
+    const d = new Date(parseInt(deMatch[3], 10), parseInt(deMatch[2], 10) - 1, parseInt(deMatch[1], 10));
+    if (!isNaN(d.getTime())) return d;
+  }
+  const parsed = new Date(str);
+  return isNaN(parsed.getTime()) ? null : parsed;
+};
+
+// Short-lived per-user cache of printed orders so timeframe/country filter clicks respond in <10ms
+const printedSalesOrdersCache = new Map();
+const PRINTED_SALES_CACHE_TTL_MS = 60 * 1000;
+
+/**
+ * Get Printed Sales Analytics (strictly orders with status === 'printed')
+ * Supports filtering by `days` (e.g. 1, 7, 14, 30, 60, 90, 180, 365, 'all'),
+ * custom `startDate` & `endDate` (YYYY-MM-DD), `country`, and `search`.
+ */
+exports.getPrintedSalesStats = catchAsync(async (req, res, next) => {
+  const userId = req.user._id || req.user.id;
+  const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(String(userId)) : userId;
+  const cacheKey = String(userId);
+
+  const TemuOrder = require('../models/temuOrder.model');
+  const EbayOrder = require('../models/ebayOrder.model');
+
+  const { days = '30', startDate, endDate, country = 'all', search = '', refresh = '' } = req.query;
+
+  // Determine active date window
+  let rangeStart = null;
+  let rangeEnd = null;
+  let effectiveDays = null;
+
+  if (startDate || endDate) {
+    if (startDate) {
+      const sd = new Date(`${startDate}T00:00:00.000Z`);
+      if (!isNaN(sd.getTime())) rangeStart = sd;
+    }
+    if (endDate) {
+      const ed = new Date(`${endDate}T23:59:59.999Z`);
+      if (!isNaN(ed.getTime())) rangeEnd = ed;
+    }
+    if (rangeStart && rangeEnd) {
+      effectiveDays = Math.max(1, Math.ceil((rangeEnd.getTime() - rangeStart.getTime()) / (24 * 60 * 60 * 1000)));
+    }
+  } else if (days && String(days).toLowerCase() !== 'all') {
+    const parsedDays = parseInt(days, 10);
+    if (!isNaN(parsedDays) && parsedDays > 0) {
+      effectiveDays = parsedDays;
+      rangeEnd = new Date();
+      rangeStart = new Date(Date.now() - parsedDays * 24 * 60 * 60 * 1000);
+    }
+  }
+
+  let allPrintedOrders;
+  const cachedEntry = printedSalesOrdersCache.get(cacheKey);
+  if (cachedEntry && refresh !== 'true' && (Date.now() - cachedEntry.timestamp < PRINTED_SALES_CACHE_TTL_MS)) {
+    allPrintedOrders = cachedEntry.orders;
+  } else {
+    const baseFilter = {
+      user: { $in: [userObjId, String(userId)] },
+      status: 'printed'
+    };
+
+    const selectFields = 'orderNum articleName variation sku quantity price productImage items shippedAt trackingUploadedAt orderDate createdAt country source';
+
+    const [temuPrinted, ebayPrinted] = await Promise.all([
+      TemuOrder.find(baseFilter).select(selectFields).lean(),
+      EbayOrder.find(baseFilter).select(selectFields).lean().catch(() => [])
+    ]);
+
+    // Deduplicate by orderNum across sources
+    const seenOrderNums = new Set();
+    allPrintedOrders = [];
+    for (const ord of [...temuPrinted, ...ebayPrinted]) {
+      const key = String(ord.orderNum || ord._id || '').trim();
+      if (key && seenOrderNums.has(key)) continue;
+      if (key) seenOrderNums.add(key);
+      allPrintedOrders.push(ord);
+    }
+
+    printedSalesOrdersCache.set(cacheKey, { orders: allPrintedOrders, timestamp: Date.now() });
+  }
+
+  const availableCountriesSet = new Set();
+  const countryFilterUpper = country && country !== 'all' ? String(country).trim().toUpperCase() : null;
+  const searchLower = search ? String(search).trim().toLowerCase() : '';
+
+  const productMap = new Map();
+  const variationFlatMap = new Map();
+  const dailyMap = new Map();
+  const countryTotalsMap = new Map();
+
+  let totalOrders = 0;
+  let totalUnitQty = 0;
+  let totalPhysicalUnits = 0;
+  let totalRevenue = 0;
+  let minOrderDateMs = Infinity;
+  let maxOrderDateMs = 0;
+
+  for (const ord of allPrintedOrders) {
+    const ordCountry = (ord.country || 'DE').toString().trim().toUpperCase();
+    if (ordCountry) availableCountriesSet.add(ordCountry);
+
+    const effDate =
+      (ord.shippedAt && !isNaN(new Date(ord.shippedAt).getTime()) ? new Date(ord.shippedAt) : null) ||
+      (ord.trackingUploadedAt && !isNaN(new Date(ord.trackingUploadedAt).getTime()) ? new Date(ord.trackingUploadedAt) : null) ||
+      parseOrderDateSafe(ord.orderDate) ||
+      (ord.createdAt && !isNaN(new Date(ord.createdAt).getTime()) ? new Date(ord.createdAt) : null);
+
+    if (!effDate) continue;
+
+    if (rangeStart && effDate < rangeStart) continue;
+    if (rangeEnd && effDate > rangeEnd) continue;
+    if (countryFilterUpper && ordCountry !== countryFilterUpper) continue;
+
+    const lineItems = Array.isArray(ord.items) && ord.items.length > 0
+      ? ord.items.map(it => ({
+          articleName: (it.articleName || ord.articleName || 'Unknown Product').trim(),
+          variation: (it.variation || ord.variation || 'Standard').trim() || 'Standard',
+          sku: (it.sku || ord.sku || '').trim(),
+          unitQty: Math.max(1, Number(it.quantity) || 1),
+          price: Number(it.price) || 0,
+          productImage: it.productImage || ord.productImage || ''
+        }))
+      : [{
+          articleName: (ord.articleName || 'Unknown Product').trim(),
+          variation: (ord.variation || 'Standard').trim() || 'Standard',
+          sku: (ord.sku || '').trim(),
+          unitQty: Math.max(1, Number(ord.quantity) || 1),
+          price: Number(ord.price) || 0,
+          productImage: ord.productImage || ''
+        }];
+
+    // Filter line items by search if provided
+    const matchedItems = searchLower
+      ? lineItems.filter(it =>
+          it.articleName.toLowerCase().includes(searchLower) ||
+          it.variation.toLowerCase().includes(searchLower) ||
+          it.sku.toLowerCase().includes(searchLower) ||
+          String(ord.orderNum || '').toLowerCase().includes(searchLower)
+        )
+      : lineItems;
+
+    if (matchedItems.length === 0) continue;
+
+    // Proportional revenue allocation when line item price is 0 but order has total price
+    const orderTotalPrice = Number(ord.price) || 0;
+    const lineItemPriceSum = lineItems.reduce((acc, it) => acc + (it.price * it.unitQty), 0);
+    const totalOrderLineQty = lineItems.reduce((acc, it) => acc + it.unitQty, 0) || 1;
+
+    const dateKey = effDate.toISOString().slice(0, 10);
+    const effMs = effDate.getTime();
+    if (effMs < minOrderDateMs) minOrderDateMs = effMs;
+    if (effMs > maxOrderDateMs) maxOrderDateMs = effMs;
+
+    let orderMatchedUnitQty = 0;
+    let orderMatchedPhysicalUnits = 0;
+    let orderMatchedRevenue = 0;
+    const seenProductsInOrder = new Set();
+    const seenVarKeysInOrder = new Set();
+
+    for (const it of matchedItems) {
+      const physUnits = calcPhysicalUnits(it.unitQty, it.variation);
+      let itemRev = 0;
+      if (lineItemPriceSum > 0 && it.price > 0) {
+        itemRev = it.price * it.unitQty;
+      } else if (orderTotalPrice > 0) {
+        itemRev = (orderTotalPrice * it.unitQty) / totalOrderLineQty;
+      }
+
+      orderMatchedUnitQty += it.unitQty;
+      orderMatchedPhysicalUnits += physUnits;
+      orderMatchedRevenue += itemRev;
+
+      // Aggregate by Product Name
+      const prodKey = it.articleName.toLowerCase();
+      if (!productMap.has(prodKey)) {
+        productMap.set(prodKey, {
+          articleName: it.articleName,
+          productImage: it.productImage || '',
+          ordersCount: 0,
+          unitQty: 0,
+          physicalUnits: 0,
+          revenue: 0,
+          lastSoldAt: effDate.toISOString(),
+          variationsMap: new Map(),
+          countriesMap: new Map(),
+          skusSet: new Set()
+        });
+      }
+      const pEntry = productMap.get(prodKey);
+      if (!pEntry.productImage && it.productImage) pEntry.productImage = it.productImage;
+      if (!seenProductsInOrder.has(prodKey)) {
+        pEntry.ordersCount += 1;
+        seenProductsInOrder.add(prodKey);
+      }
+      pEntry.unitQty += it.unitQty;
+      pEntry.physicalUnits += physUnits;
+      pEntry.revenue += itemRev;
+      if (effDate.toISOString() > pEntry.lastSoldAt) pEntry.lastSoldAt = effDate.toISOString();
+      if (it.sku) pEntry.skusSet.add(it.sku);
+      pEntry.countriesMap.set(ordCountry, (pEntry.countriesMap.get(ordCountry) || 0) + it.unitQty);
+
+      // Sub-aggregate variation inside product
+      const varKey = `${prodKey}|||${it.variation.toLowerCase()}`;
+      if (!pEntry.variationsMap.has(it.variation)) {
+        pEntry.variationsMap.set(it.variation, {
+          variation: it.variation,
+          sku: it.sku || '',
+          ordersCount: 0,
+          unitQty: 0,
+          physicalUnits: 0,
+          revenue: 0
+        });
+      }
+      const vSub = pEntry.variationsMap.get(it.variation);
+      if (!vSub.sku && it.sku) vSub.sku = it.sku;
+      if (!seenVarKeysInOrder.has(varKey)) {
+        vSub.ordersCount += 1;
+      }
+      vSub.unitQty += it.unitQty;
+      vSub.physicalUnits += physUnits;
+      vSub.revenue += itemRev;
+
+      // Flat Product + Variation table row
+      if (!variationFlatMap.has(varKey)) {
+        variationFlatMap.set(varKey, {
+          articleName: it.articleName,
+          variation: it.variation,
+          sku: it.sku || '',
+          productImage: it.productImage || '',
+          ordersCount: 0,
+          unitQty: 0,
+          physicalUnits: 0,
+          revenue: 0,
+          lastSoldAt: effDate.toISOString(),
+          countriesMap: new Map()
+        });
+      }
+      const flatEntry = variationFlatMap.get(varKey);
+      if (!flatEntry.productImage && it.productImage) flatEntry.productImage = it.productImage;
+      if (!flatEntry.sku && it.sku) flatEntry.sku = it.sku;
+      if (!seenVarKeysInOrder.has(varKey)) {
+        flatEntry.ordersCount += 1;
+        seenVarKeysInOrder.add(varKey);
+      }
+      flatEntry.unitQty += it.unitQty;
+      flatEntry.physicalUnits += physUnits;
+      flatEntry.revenue += itemRev;
+      if (effDate.toISOString() > flatEntry.lastSoldAt) flatEntry.lastSoldAt = effDate.toISOString();
+      flatEntry.countriesMap.set(ordCountry, (flatEntry.countriesMap.get(ordCountry) || 0) + it.unitQty);
+    }
+
+    totalOrders += 1;
+    totalUnitQty += orderMatchedUnitQty;
+    totalPhysicalUnits += orderMatchedPhysicalUnits;
+    totalRevenue += orderMatchedRevenue;
+
+    // Daily trend
+    if (!dailyMap.has(dateKey)) {
+      dailyMap.set(dateKey, { date: dateKey, orders: 0, unitQty: 0, physicalUnits: 0, revenue: 0 });
+    }
+    const dayEntry = dailyMap.get(dateKey);
+    dayEntry.orders += 1;
+    dayEntry.unitQty += orderMatchedUnitQty;
+    dayEntry.physicalUnits += orderMatchedPhysicalUnits;
+    dayEntry.revenue += orderMatchedRevenue;
+
+    // Country summary
+    if (!countryTotalsMap.has(ordCountry)) {
+      countryTotalsMap.set(ordCountry, { country: ordCountry, orders: 0, unitQty: 0, physicalUnits: 0, revenue: 0 });
+    }
+    const cEntry = countryTotalsMap.get(ordCountry);
+    cEntry.orders += 1;
+    cEntry.unitQty += orderMatchedUnitQty;
+    cEntry.physicalUnits += orderMatchedPhysicalUnits;
+    cEntry.revenue += orderMatchedRevenue;
+  }
+
+  const products = Array.from(productMap.values())
+    .map(p => ({
+      articleName: p.articleName,
+      productImage: p.productImage,
+      skus: Array.from(p.skusSet),
+      ordersCount: p.ordersCount,
+      unitQty: p.unitQty,
+      physicalUnits: p.physicalUnits,
+      revenue: Number(p.revenue.toFixed(2)),
+      lastSoldAt: p.lastSoldAt,
+      variations: Array.from(p.variationsMap.values())
+        .map(v => ({ ...v, revenue: Number(v.revenue.toFixed(2)) }))
+        .sort((a, b) => b.unitQty - a.unitQty),
+      topCountries: Array.from(p.countriesMap.entries())
+        .map(([code, qty]) => ({ country: code, unitQty: qty }))
+        .sort((a, b) => b.unitQty - a.unitQty)
+        .slice(0, 5)
+    }))
+    .sort((a, b) => b.unitQty - a.unitQty);
+
+  const productVariations = Array.from(variationFlatMap.values())
+    .map(v => ({
+      articleName: v.articleName,
+      variation: v.variation,
+      sku: v.sku,
+      productImage: v.productImage,
+      ordersCount: v.ordersCount,
+      unitQty: v.unitQty,
+      physicalUnits: v.physicalUnits,
+      revenue: Number(v.revenue.toFixed(2)),
+      lastSoldAt: v.lastSoldAt,
+      topCountries: Array.from(v.countriesMap.entries())
+        .map(([code, qty]) => ({ country: code, unitQty: qty }))
+        .sort((a, b) => b.unitQty - a.unitQty)
+        .slice(0, 5)
+    }))
+    .sort((a, b) => b.unitQty - a.unitQty);
+
+  const dailySeries = Array.from(dailyMap.values())
+    .map(d => ({ ...d, revenue: Number(d.revenue.toFixed(2)) }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const countrySummary = Array.from(countryTotalsMap.values())
+    .map(c => ({ ...c, revenue: Number(c.revenue.toFixed(2)) }))
+    .sort((a, b) => b.unitQty - a.unitQty);
+
+  const spanDays = effectiveDays || (
+    maxOrderDateMs > minOrderDateMs
+      ? Math.max(1, Math.ceil((maxOrderDateMs - minOrderDateMs) / (24 * 60 * 60 * 1000)) + 1)
+      : 1
+  );
+
+  res.status(200).json({
+    status: 'success',
+    data: {
+      summary: {
+        totalOrders,
+        totalUnitQty,
+        totalPhysicalUnits,
+        totalRevenue: Number(totalRevenue.toFixed(2)),
+        uniqueProducts: products.length,
+        uniqueVariations: productVariations.length,
+        avgOrdersPerDay: Number((totalOrders / spanDays).toFixed(1)),
+        avgUnitsPerDay: Number((totalUnitQty / spanDays).toFixed(1)),
+        spanDays
+      },
+      products,
+      productVariations,
+      dailySeries,
+      countrySummary,
+      availableCountries: Array.from(availableCountriesSet).sort()
+    }
+  });
+});
