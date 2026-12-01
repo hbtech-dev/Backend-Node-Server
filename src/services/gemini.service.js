@@ -401,11 +401,240 @@ INSTRUCTIONS:
   };
 };
 
+/**
+ * Generate a next-30-day sales & order volume prediction from historical Printed orders
+ * Uses the configured Gemini AI model with statistical fallback if API key is missing/unreachable.
+ */
+const generateSalesForecast = async ({
+  recentWindows,
+  weeklyTotals = [],
+  topProducts = [],
+  topMarkets = [],
+  baseline,
+  lang = 'en',
+  apiKey,
+  model = DEFAULT_MODEL
+}) => {
+  const key = getActiveApiKey(apiKey);
+
+  // Build clean statistical fallback first (also serves as grounding context for Gemini)
+  const fallbackForecast = {
+    predictedOrders: baseline.predictedOrders,
+    minOrders: baseline.minOrders,
+    maxOrders: baseline.maxOrders,
+    predictedUnitQty: baseline.predictedUnitQty,
+    predictedPhysicalUnits: baseline.predictedPhysicalUnits,
+    predictedRevenue: baseline.predictedRevenue,
+    growthTrendPct: baseline.growthTrendPct,
+    confidence: baseline.confidence,
+    executiveSummary:
+      `Based on your historical printed orders (${recentWindows.last7d.orders} in the last 7 days, ${recentWindows.last30d.orders} in the last 30 days, and ${recentWindows.allTime.orders} total), you are projected to receive approximately ${baseline.predictedOrders} orders (${baseline.minOrders}–${baseline.maxOrders} range) and ${baseline.predictedUnitQty} units in the next 30 days.`,
+    keyInsights: [
+      `Recent 7-day pace is ${recentWindows.last7d.avgOrdersPerDay} orders/day vs ${recentWindows.last30d.avgOrdersPerDay} orders/day over the last 30 days (${baseline.growthTrendPct >= 0 ? '+' : ''}${baseline.growthTrendPct}% momentum).`,
+      topProducts[0]
+        ? `Top driver is "${topProducts[0].articleName.slice(0, 65)}" with ~${topProducts[0].baselineNext30UnitQty} projected units next month.`
+        : 'Continue syncing printed orders to refine product-level demand forecasts.',
+      topMarkets[0]
+        ? `Strongest market is ${topMarkets[0].country} (${topMarkets[0].unitQty} units in last 30 days).`
+        : 'Sales are distributed across connected EU markets.'
+    ],
+    productForecasts: topProducts.map(p => ({
+      articleName: p.articleName,
+      productImage: p.productImage || '',
+      last7UnitQty: p.last7UnitQty,
+      last30UnitQty: p.last30UnitQty,
+      last30Orders: p.last30Orders,
+      predictedOrders: p.baselineNext30Orders,
+      predictedUnitQty: p.baselineNext30UnitQty,
+      predictedPhysicalUnits: p.baselineNext30PhysicalUnits,
+      recommendedStock: Math.ceil(p.baselineNext30PhysicalUnits * 1.15),
+      trend: p.momentumPct >= 10 ? 'rising' : p.momentumPct <= -10 ? 'cooling' : 'steady',
+      momentumPct: p.momentumPct
+    })),
+    aiGenerated: false,
+    model: 'Statistical Trend Model'
+  };
+
+  if (!key) {
+    return fallbackForecast;
+  }
+
+  const compactProducts = topProducts.slice(0, 12).map((p, idx) => ({
+    rank: idx + 1,
+    name: p.articleName.slice(0, 90),
+    last7dUnits: p.last7UnitQty,
+    last30dOrders: p.last30Orders,
+    last30dUnits: p.last30UnitQty,
+    last60dUnits: p.last60UnitQty,
+    allTimeUnits: p.allTimeUnitQty,
+    momentumPct: p.momentumPct,
+    baselineNext30Orders: p.baselineNext30Orders,
+    baselineNext30Units: p.baselineNext30UnitQty
+  }));
+
+  const prompt = `You are an e-commerce demand forecasting AI analyst for a European Temu/eBay merchant.
+Analyze the historical PRINTED (completed/shipped) orders data below and predict the realistic sales & order volume for the NEXT 30 DAYS (next month).
+
+HISTORICAL PRINTED ORDERS SUMMARY:
+- Last 7 days: ${recentWindows.last7d.orders} orders (${recentWindows.last7d.avgOrdersPerDay}/day), ${recentWindows.last7d.unitQty} unit qty, €${recentWindows.last7d.revenue}
+- Last 14 days: ${recentWindows.last14d.orders} orders (${recentWindows.last14d.avgOrdersPerDay}/day), ${recentWindows.last14d.unitQty} unit qty, €${recentWindows.last14d.revenue}
+- Last 30 days: ${recentWindows.last30d.orders} orders (${recentWindows.last30d.avgOrdersPerDay}/day), ${recentWindows.last30d.unitQty} unit qty, €${recentWindows.last30d.revenue}
+- Previous 30 days (days 31-60): ${recentWindows.prev30d.orders} orders, ${recentWindows.prev30d.unitQty} unit qty, €${recentWindows.prev30d.revenue}
+- All-time printed (${recentWindows.allTime.spanDays} days): ${recentWindows.allTime.orders} orders, ${recentWindows.allTime.unitQty} unit qty, €${recentWindows.allTime.revenue}
+
+WEEKLY TREND (oldest to newest):
+${JSON.stringify(weeklyTotals)}
+
+TOP MARKETS (last 30 days):
+${JSON.stringify(topMarkets.slice(0, 8))}
+
+TOP PRODUCTS PERFORMANCE:
+${JSON.stringify(compactProducts)}
+
+STATISTICAL BASELINE (weighted 7d/30d/60d velocity):
+${JSON.stringify({
+  predictedOrders: baseline.predictedOrders,
+  minOrders: baseline.minOrders,
+  maxOrders: baseline.maxOrders,
+  predictedUnitQty: baseline.predictedUnitQty,
+  predictedPhysicalUnits: baseline.predictedPhysicalUnits,
+  predictedRevenue: baseline.predictedRevenue,
+  growthTrendPct: baseline.growthTrendPct
+})}
+
+INSTRUCTIONS:
+1. Weigh recent momentum (last 7d & 14d vs 30d & prev 30d), weekly direction, and product velocity carefully.
+2. Stay realistic and mathematically grounded in the actual numbers above (do not hallucinate extreme numbers).
+3. Respond in ${lang === 'de' ? 'German' : 'English'}.
+4. Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):
+{
+  "predictedOrders": <integer>,
+  "minOrders": <integer>,
+  "maxOrders": <integer>,
+  "predictedUnitQty": <integer>,
+  "predictedPhysicalUnits": <integer>,
+  "predictedRevenue": <number with 2 decimals>,
+  "growthTrendPct": <number with 1 decimal, e.g. 12.5 or -4.2>,
+  "confidence": "High" | "Medium" | "Low",
+  "executiveSummary": "<2 concise sentences explaining the next-month prediction using the real numbers>",
+  "keyInsights": ["<insight 1>", "<insight 2>", "<insight 3>", "<insight 4>"],
+  "productAdjustments": [
+    {
+      "rank": <1-based rank from TOP PRODUCTS PERFORMANCE>,
+      "predictedOrders": <integer>,
+      "predictedUnitQty": <integer>,
+      "trend": "rising" | "steady" | "cooling",
+      "note": "<short 4-8 word restock or demand note>"
+    }
+  ]
+}`;
+
+  const candidateModels = [
+    model,
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash'
+  ].filter(Boolean);
+  const uniqueModels = [...new Set(candidateModels)];
+
+  for (const targetModel of uniqueModels) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${key}`;
+    try {
+      const res = await httpFetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.3,
+            maxOutputTokens: 1200,
+            responseMimeType: 'application/json'
+          }
+        }),
+        timeout: 15000
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.warn(`[Gemini Sales Forecast] Model ${targetModel} error (${res.status}):`, errText.slice(0, 180));
+        continue;
+      }
+
+      const data = await res.json();
+      let rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!rawText) continue;
+
+      rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      const parsed = JSON.parse(rawText);
+
+      const safeOrders = Number(parsed.predictedOrders) > 0 ? Math.round(Number(parsed.predictedOrders)) : baseline.predictedOrders;
+      const safeMin = Number(parsed.minOrders) > 0 ? Math.min(safeOrders, Math.round(Number(parsed.minOrders))) : Math.max(1, Math.round(safeOrders * 0.85));
+      const safeMax = Number(parsed.maxOrders) > 0 ? Math.max(safeOrders, Math.round(Number(parsed.maxOrders))) : Math.round(safeOrders * 1.15);
+      const safeUnitQty = Number(parsed.predictedUnitQty) > 0 ? Math.round(Number(parsed.predictedUnitQty)) : baseline.predictedUnitQty;
+      const safePhysical = Number(parsed.predictedPhysicalUnits) >= safeUnitQty ? Math.round(Number(parsed.predictedPhysicalUnits)) : Math.max(safeUnitQty, baseline.predictedPhysicalUnits);
+      const safeRevenue = Number(parsed.predictedRevenue) > 0 ? Number(Number(parsed.predictedRevenue).toFixed(2)) : baseline.predictedRevenue;
+      const safeGrowth = Number.isFinite(Number(parsed.growthTrendPct)) ? Number(Number(parsed.growthTrendPct).toFixed(1)) : baseline.growthTrendPct;
+
+      const adjByRank = new Map();
+      if (Array.isArray(parsed.productAdjustments)) {
+        for (const adj of parsed.productAdjustments) {
+          if (adj && adj.rank) adjByRank.set(Number(adj.rank), adj);
+        }
+      }
+
+      const mergedProducts = fallbackForecast.productForecasts.map((pf, idx) => {
+        const adj = adjByRank.get(idx + 1);
+        if (!adj) return pf;
+        const pOrders = Number(adj.predictedOrders) > 0 ? Math.round(Number(adj.predictedOrders)) : pf.predictedOrders;
+        const pUnits = Number(adj.predictedUnitQty) > 0 ? Math.round(Number(adj.predictedUnitQty)) : pf.predictedUnitQty;
+        const ratio = pf.predictedUnitQty > 0 ? pf.predictedPhysicalUnits / pf.predictedUnitQty : 1;
+        const pPhys = Math.max(pUnits, Math.round(pUnits * ratio));
+        return {
+          ...pf,
+          predictedOrders: pOrders,
+          predictedUnitQty: pUnits,
+          predictedPhysicalUnits: pPhys,
+          recommendedStock: Math.ceil(pPhys * 1.15),
+          trend: ['rising', 'steady', 'cooling'].includes(adj.trend) ? adj.trend : pf.trend,
+          aiNote: typeof adj.note === 'string' ? adj.note.slice(0, 90) : ''
+        };
+      });
+
+      return {
+        predictedOrders: safeOrders,
+        minOrders: safeMin,
+        maxOrders: safeMax,
+        predictedUnitQty: safeUnitQty,
+        predictedPhysicalUnits: safePhysical,
+        predictedRevenue: safeRevenue,
+        growthTrendPct: safeGrowth,
+        confidence: ['High', 'Medium', 'Low'].includes(parsed.confidence) ? parsed.confidence : baseline.confidence,
+        executiveSummary: typeof parsed.executiveSummary === 'string' && parsed.executiveSummary.trim()
+          ? parsed.executiveSummary.trim()
+          : fallbackForecast.executiveSummary,
+        keyInsights: Array.isArray(parsed.keyInsights) && parsed.keyInsights.length > 0
+          ? parsed.keyInsights.slice(0, 5).map(s => String(s).trim()).filter(Boolean)
+          : fallbackForecast.keyInsights,
+        productForecasts: mergedProducts,
+        aiGenerated: true,
+        model: targetModel
+      };
+    } catch (err) {
+      console.warn(`[Gemini Sales Forecast] Model ${targetModel} exception:`, err.message);
+    }
+  }
+
+  return fallbackForecast;
+};
+
 module.exports = {
   testGeminiConnection,
   generateHumanReturnReply,
   generateHumanTicketReply,
   generateHumanFulfillmentAppeal,
   generateRandomHumanFulfillmentAppeal,
+  generateSalesForecast,
   DEFAULT_MODEL
 };

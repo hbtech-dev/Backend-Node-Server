@@ -16,6 +16,7 @@ router.get('/', inventoryController.getAllInventory);
 router.get('/scan-logs', inventoryController.getScanLogs);
 router.get('/scan-logs/stats', inventoryController.getScanStats);
 router.get('/sales-stats', inventoryController.getPrintedSalesStats);
+router.get('/sales-forecast', inventoryController.getPrintedSalesForecast);
 router.post('/', inventoryController.createInventoryItem);
 router.post('/scan-barcode', inventoryController.scanRfidTag);
 router.post('/scan-rfid', inventoryController.scanRfidTag);

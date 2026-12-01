@@ -1858,3 +1858,447 @@ exports.getPrintedSalesStats = catchAsync(async (req, res, next) => {
 
   res.status(200).json(responsePayload);
 });
+
+// Cache AI forecasts per user+lang for 10 minutes (bypass with ?refresh=true)
+const salesForecastCache = new Map();
+const SALES_FORECAST_CACHE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * AI-Powered Next-Month (30-Day) Order & Demand Forecast
+ * Aggregates historical Printed orders in MongoDB and invokes the app's Gemini AI model
+ * to predict next month's orders, units, revenue, and per-product restock quantities.
+ */
+exports.getPrintedSalesForecast = catchAsync(async (req, res, next) => {
+  const userId = req.user._id || req.user.id;
+  const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(String(userId)) : userId;
+  const lang = req.query.lang === 'de' ? 'de' : 'en';
+  const forceRefresh = req.query.refresh === 'true';
+  const cacheKey = `${String(userId)}|${lang}`;
+
+  const cached = salesForecastCache.get(cacheKey);
+  if (cached && !forceRefresh && (Date.now() - cached.timestamp < SALES_FORECAST_CACHE_TTL_MS)) {
+    return res.status(200).json(cached.payload);
+  }
+
+  const TemuOrder = require('../models/temuOrder.model');
+  const EbayOrder = require('../models/ebayOrder.model');
+  const User = require('../models/user.model');
+  const geminiService = require('../services/gemini.service');
+
+  const now = Date.now();
+  const d7Cutoff = new Date(now - 7 * 24 * 60 * 60 * 1000);
+  const d14Cutoff = new Date(now - 14 * 24 * 60 * 60 * 1000);
+  const d30Cutoff = new Date(now - 30 * 24 * 60 * 60 * 1000);
+  const d60Cutoff = new Date(now - 60 * 24 * 60 * 60 * 1000);
+  const d84Cutoff = new Date(now - 84 * 24 * 60 * 60 * 1000); // 12 weeks
+
+  const buildForecastPipeline = (matchUser) => {
+    const lineItemsStage = {
+      $addFields: {
+        rawLineItems: {
+          $cond: [
+            { $gt: [{ $size: { $ifNull: ['$items', []] } }, 0] },
+            {
+              $map: {
+                input: '$items',
+                as: 'it',
+                in: {
+                  articleName: { $trim: { input: { $ifNull: ['$$it.articleName', { $ifNull: ['$articleName', 'Unknown Product'] }] } } },
+                  variation: {
+                    $let: {
+                      vars: { v: { $trim: { input: { $ifNull: ['$$it.variation', { $ifNull: ['$variation', 'Standard'] }] } } } },
+                      in: { $cond: [{ $eq: ['$$v', ''] }, 'Standard', '$$v'] }
+                    }
+                  },
+                  unitQty: { $max: [1, { $toDouble: { $ifNull: ['$$it.quantity', 1] } }] },
+                  productImage: { $ifNull: ['$$it.productImage', { $ifNull: ['$productImage', ''] }] }
+                }
+              }
+            },
+            [
+              {
+                articleName: { $trim: { input: { $ifNull: ['$articleName', 'Unknown Product'] } } },
+                variation: {
+                  $let: {
+                    vars: { v: { $trim: { input: { $ifNull: ['$variation', 'Standard'] } } } },
+                    in: { $cond: [{ $eq: ['$$v', ''] }, 'Standard', '$$v'] }
+                  }
+                },
+                unitQty: { $max: [1, { $toDouble: { $ifNull: ['$quantity', 1] } }] },
+                productImage: { $ifNull: ['$productImage', ''] }
+              }
+            ]
+          ]
+        }
+      }
+    };
+
+    return [
+      { $match: { user: matchUser, status: 'printed' } },
+      {
+        $project: {
+          orderNum: 1,
+          articleName: 1,
+          variation: 1,
+          quantity: 1,
+          price: { $toDouble: { $ifNull: ['$price', 0] } },
+          productImage: 1,
+          items: 1,
+          effDate: { $ifNull: ['$shippedAt', { $ifNull: ['$trackingUploadedAt', '$createdAt'] }] },
+          normCountry: { $toUpper: { $trim: { input: { $ifNull: ['$country', 'DE'] } } } }
+        }
+      },
+      {
+        $facet: {
+          windowOrders: [
+            {
+              $group: {
+                _id: null,
+                allOrders: { $sum: 1 },
+                allRevenue: { $sum: '$price' },
+                minDate: { $min: '$effDate' },
+                maxDate: { $max: '$effDate' },
+                d7Orders: { $sum: { $cond: [{ $gte: ['$effDate', d7Cutoff] }, 1, 0] } },
+                d7Revenue: { $sum: { $cond: [{ $gte: ['$effDate', d7Cutoff] }, '$price', 0] } },
+                d14Orders: { $sum: { $cond: [{ $gte: ['$effDate', d14Cutoff] }, 1, 0] } },
+                d14Revenue: { $sum: { $cond: [{ $gte: ['$effDate', d14Cutoff] }, '$price', 0] } },
+                d30Orders: { $sum: { $cond: [{ $gte: ['$effDate', d30Cutoff] }, 1, 0] } },
+                d30Revenue: { $sum: { $cond: [{ $gte: ['$effDate', d30Cutoff] }, '$price', 0] } },
+                prev30Orders: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $lt: ['$effDate', d30Cutoff] }, { $gte: ['$effDate', d60Cutoff] }] },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                prev30Revenue: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $lt: ['$effDate', d30Cutoff] }, { $gte: ['$effDate', d60Cutoff] }] },
+                      '$price',
+                      0
+                    ]
+                  }
+                }
+              }
+            }
+          ],
+          weeklyOrders: [
+            { $match: { effDate: { $gte: d84Cutoff } } },
+            {
+              $group: {
+                _id: { $dateToString: { format: '%Y-W%V', date: '$effDate' } },
+                weekStart: { $min: { $dateToString: { format: '%Y-%m-%d', date: '$effDate' } } },
+                orders: { $sum: 1 },
+                revenue: { $sum: '$price' }
+              }
+            },
+            { $sort: { _id: 1 } }
+          ],
+          topMarkets30d: [
+            { $match: { effDate: { $gte: d30Cutoff } } },
+            {
+              $group: {
+                _id: '$normCountry',
+                orders: { $sum: 1 },
+                unitQty: { $sum: { $max: [1, { $toDouble: { $ifNull: ['$quantity', 1] } }] } },
+                revenue: { $sum: '$price' }
+              }
+            },
+            { $sort: { orders: -1 } },
+            { $limit: 10 }
+          ],
+          productWindows: [
+            lineItemsStage,
+            { $unwind: '$rawLineItems' },
+            {
+              $group: {
+                _id: {
+                  prodKey: { $toLower: '$rawLineItems.articleName' },
+                  variation: '$rawLineItems.variation'
+                },
+                articleName: { $first: '$rawLineItems.articleName' },
+                productImage: { $max: '$rawLineItems.productImage' },
+                allUnits: { $sum: '$rawLineItems.unitQty' },
+                d7Units: { $sum: { $cond: [{ $gte: ['$effDate', d7Cutoff] }, '$rawLineItems.unitQty', 0] } },
+                d14Units: { $sum: { $cond: [{ $gte: ['$effDate', d14Cutoff] }, '$rawLineItems.unitQty', 0] } },
+                d30Units: { $sum: { $cond: [{ $gte: ['$effDate', d30Cutoff] }, '$rawLineItems.unitQty', 0] } },
+                prev30Units: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $lt: ['$effDate', d30Cutoff] }, { $gte: ['$effDate', d60Cutoff] }] },
+                      '$rawLineItems.unitQty',
+                      0
+                    ]
+                  }
+                },
+                d30OrderIds: {
+                  $addToSet: { $cond: [{ $gte: ['$effDate', d30Cutoff] }, { $ifNull: ['$orderNum', '$_id'] }, '$$REMOVE'] }
+                },
+                d7OrderIds: {
+                  $addToSet: { $cond: [{ $gte: ['$effDate', d7Cutoff] }, { $ifNull: ['$orderNum', '$_id'] }, '$$REMOVE'] }
+                }
+              }
+            },
+            {
+              $project: {
+                articleName: 1,
+                productImage: 1,
+                allUnits: 1,
+                d7Units: 1,
+                d14Units: 1,
+                d30Units: 1,
+                prev30Units: 1,
+                d30Orders: { $size: '$d30OrderIds' },
+                d7Orders: { $size: '$d7OrderIds' }
+              }
+            }
+          ]
+        }
+      }
+    ];
+  };
+
+  const [temuAgg, ebayAgg, userDoc] = await Promise.all([
+    TemuOrder.aggregate(buildForecastPipeline(userObjId)).allowDiskUse(true),
+    EbayOrder.aggregate(buildForecastPipeline(userObjId)).allowDiskUse(true).catch(() => []),
+    User.findById(userObjId).select('geminiApiKey geminiModel').lean().catch(() => null)
+  ]);
+
+  const sources = [temuAgg?.[0], ebayAgg?.[0]].filter(Boolean);
+
+  const w = {
+    allOrders: 0, allRevenue: 0, allUnits: 0, allPhysical: 0,
+    d7Orders: 0, d7Revenue: 0, d7Units: 0, d7Physical: 0,
+    d14Orders: 0, d14Revenue: 0, d14Units: 0, d14Physical: 0,
+    d30Orders: 0, d30Revenue: 0, d30Units: 0, d30Physical: 0,
+    prev30Orders: 0, prev30Revenue: 0, prev30Units: 0, prev30Physical: 0,
+    minDateMs: Infinity, maxDateMs: 0
+  };
+
+  const weeklyMap = new Map();
+  const marketMap = new Map();
+  const prodMap = new Map();
+
+  for (const src of sources) {
+    const wo = src.windowOrders?.[0];
+    if (wo) {
+      w.allOrders += wo.allOrders || 0;
+      w.allRevenue += wo.allRevenue || 0;
+      w.d7Orders += wo.d7Orders || 0;
+      w.d7Revenue += wo.d7Revenue || 0;
+      w.d14Orders += wo.d14Orders || 0;
+      w.d14Revenue += wo.d14Revenue || 0;
+      w.d30Orders += wo.d30Orders || 0;
+      w.d30Revenue += wo.d30Revenue || 0;
+      w.prev30Orders += wo.prev30Orders || 0;
+      w.prev30Revenue += wo.prev30Revenue || 0;
+      if (wo.minDate) w.minDateMs = Math.min(w.minDateMs, new Date(wo.minDate).getTime());
+      if (wo.maxDate) w.maxDateMs = Math.max(w.maxDateMs, new Date(wo.maxDate).getTime());
+    }
+
+    for (const wk of (src.weeklyOrders || [])) {
+      if (!wk._id) continue;
+      if (!weeklyMap.has(wk._id)) {
+        weeklyMap.set(wk._id, { week: wk._id, weekStart: wk.weekStart, orders: 0, revenue: 0 });
+      }
+      const entry = weeklyMap.get(wk._id);
+      entry.orders += wk.orders || 0;
+      entry.revenue += wk.revenue || 0;
+    }
+
+    for (const m of (src.topMarkets30d || [])) {
+      const code = m._id || 'DE';
+      if (!marketMap.has(code)) {
+        marketMap.set(code, { country: code, orders: 0, unitQty: 0, revenue: 0 });
+      }
+      const entry = marketMap.get(code);
+      entry.orders += m.orders || 0;
+      entry.unitQty += m.unitQty || 0;
+      entry.revenue += m.revenue || 0;
+    }
+
+    for (const pw of (src.productWindows || [])) {
+      const prodKey = pw._id.prodKey;
+      const mult = getPackMultiplier(pw._id.variation || '');
+      const u7 = pw.d7Units || 0;
+      const u14 = pw.d14Units || 0;
+      const u30 = pw.d30Units || 0;
+      const uPrev30 = pw.prev30Units || 0;
+      const uAll = pw.allUnits || 0;
+
+      w.d7Units += u7; w.d7Physical += u7 * mult;
+      w.d14Units += u14; w.d14Physical += u14 * mult;
+      w.d30Units += u30; w.d30Physical += u30 * mult;
+      w.prev30Units += uPrev30; w.prev30Physical += uPrev30 * mult;
+      w.allUnits += uAll; w.allPhysical += uAll * mult;
+
+      if (!prodMap.has(prodKey)) {
+        prodMap.set(prodKey, {
+          articleName: pw.articleName || 'Unknown Product',
+          productImage: pw.productImage || '',
+          last7Orders: 0,
+          last30Orders: 0,
+          last7UnitQty: 0,
+          last14UnitQty: 0,
+          last30UnitQty: 0,
+          prev30UnitQty: 0,
+          last60UnitQty: 0,
+          allTimeUnitQty: 0,
+          last30PhysicalUnits: 0,
+          last7PhysicalUnits: 0
+        });
+      }
+      const p = prodMap.get(prodKey);
+      if (!p.productImage && pw.productImage) p.productImage = pw.productImage;
+      p.last7Orders += pw.d7Orders || 0;
+      p.last30Orders += pw.d30Orders || 0;
+      p.last7UnitQty += u7;
+      p.last14UnitQty += u14;
+      p.last30UnitQty += u30;
+      p.prev30UnitQty += uPrev30;
+      p.last60UnitQty += u30 + uPrev30;
+      p.allTimeUnitQty += uAll;
+      p.last30PhysicalUnits += u30 * mult;
+      p.last7PhysicalUnits += u7 * mult;
+    }
+  }
+
+  const allSpanDays = w.maxDateMs > w.minDateMs
+    ? Math.max(1, Math.ceil((w.maxDateMs - w.minDateMs) / (24 * 60 * 60 * 1000)) + 1)
+    : 1;
+
+  // Weighted daily order & unit velocity (recent 7d: 45%, 30d: 35%, 60d: 20%)
+  const r7Orders = w.d7Orders / 7;
+  const r30Orders = w.d30Orders / 30;
+  const r60Orders = (w.d30Orders + w.prev30Orders) / Math.min(60, Math.max(30, allSpanDays));
+  const weightedDailyOrders = w.d30Orders > 0
+    ? (0.45 * r7Orders + 0.35 * r30Orders + 0.20 * r60Orders)
+    : (w.allOrders / allSpanDays);
+
+  const r7Units = w.d7Units / 7;
+  const r30Units = w.d30Units / 30;
+  const r60Units = (w.d30Units + w.prev30Units) / Math.min(60, Math.max(30, allSpanDays));
+  const weightedDailyUnits = w.d30Units > 0
+    ? (0.45 * r7Units + 0.35 * r30Units + 0.20 * r60Units)
+    : (w.allUnits / allSpanDays);
+
+  const predictedOrders = Math.max(0, Math.round(weightedDailyOrders * 30));
+  const predictedUnitQty = Math.max(predictedOrders, Math.round(weightedDailyUnits * 30));
+  const physRatio = w.d30Units > 0 ? (w.d30Physical / w.d30Units) : (w.allUnits > 0 ? w.allPhysical / w.allUnits : 1);
+  const predictedPhysicalUnits = Math.max(predictedUnitQty, Math.round(predictedUnitQty * physRatio));
+  const avgOrderRev = w.d30Orders > 0 ? (w.d30Revenue / w.d30Orders) : (w.allOrders > 0 ? w.allRevenue / w.allOrders : 0);
+  const predictedRevenue = Number((predictedOrders * avgOrderRev).toFixed(2));
+  const growthTrendPct = w.d30Orders > 0
+    ? Number((((predictedOrders - w.d30Orders) / w.d30Orders) * 100).toFixed(1))
+    : 0;
+
+  const spread = allSpanDays >= 45 ? 0.12 : allSpanDays >= 20 ? 0.18 : 0.25;
+  const baseline = {
+    predictedOrders,
+    minOrders: Math.max(0, Math.round(predictedOrders * (1 - spread))),
+    maxOrders: Math.round(predictedOrders * (1 + spread)),
+    predictedUnitQty,
+    predictedPhysicalUnits,
+    predictedRevenue,
+    growthTrendPct,
+    confidence: allSpanDays >= 45 && w.d30Orders >= 50 ? 'High' : allSpanDays >= 14 && w.d30Orders >= 15 ? 'Medium' : 'Low'
+  };
+
+  const recentWindows = {
+    last7d: {
+      orders: w.d7Orders,
+      unitQty: w.d7Units,
+      revenue: Number(w.d7Revenue.toFixed(2)),
+      avgOrdersPerDay: Number((w.d7Orders / 7).toFixed(1))
+    },
+    last14d: {
+      orders: w.d14Orders,
+      unitQty: w.d14Units,
+      revenue: Number(w.d14Revenue.toFixed(2)),
+      avgOrdersPerDay: Number((w.d14Orders / 14).toFixed(1))
+    },
+    last30d: {
+      orders: w.d30Orders,
+      unitQty: w.d30Units,
+      revenue: Number(w.d30Revenue.toFixed(2)),
+      avgOrdersPerDay: Number((w.d30Orders / 30).toFixed(1))
+    },
+    prev30d: {
+      orders: w.prev30Orders,
+      unitQty: w.prev30Units,
+      revenue: Number(w.prev30Revenue.toFixed(2))
+    },
+    allTime: {
+      orders: w.allOrders,
+      unitQty: w.allUnits,
+      revenue: Number(w.allRevenue.toFixed(2)),
+      spanDays: allSpanDays
+    }
+  };
+
+  const topProducts = Array.from(prodMap.values())
+    .filter(p => p.last60UnitQty > 0 || p.allTimeUnitQty > 0)
+    .map(p => {
+      const pRate7 = p.last7UnitQty / 7;
+      const pRate30 = p.last30UnitQty / 30;
+      const pRate60 = p.last60UnitQty / Math.min(60, Math.max(30, allSpanDays));
+      const wUnitRate = p.last30UnitQty > 0 ? (0.45 * pRate7 + 0.35 * pRate30 + 0.20 * pRate60) : (p.allTimeUnitQty / allSpanDays);
+      const next30Units = Math.max(1, Math.round(wUnitRate * 30));
+      const pOrdRatio = p.last30UnitQty > 0 ? (p.last30Orders / p.last30UnitQty) : 0.92;
+      const next30Orders = Math.max(1, Math.round(next30Units * Math.min(1, pOrdRatio)));
+      const pPhysRatio = p.last30UnitQty > 0 ? (p.last30PhysicalUnits / p.last30UnitQty) : 1;
+      const next30Phys = Math.max(next30Units, Math.round(next30Units * pPhysRatio));
+      const momentumPct = p.last30UnitQty > 0
+        ? Number((((pRate7 * 30 - p.last30UnitQty) / p.last30UnitQty) * 100).toFixed(1))
+        : 0;
+      return {
+        ...p,
+        momentumPct,
+        baselineNext30Orders: next30Orders,
+        baselineNext30UnitQty: next30Units,
+        baselineNext30PhysicalUnits: next30Phys
+      };
+    })
+    .sort((a, b) => b.baselineNext30UnitQty - a.baselineNext30UnitQty)
+    .slice(0, 12);
+
+  const weeklyTotals = Array.from(weeklyMap.values())
+    .map(x => ({ ...x, revenue: Number(x.revenue.toFixed(2)) }))
+    .sort((a, b) => a.week.localeCompare(b.week));
+
+  const topMarkets = Array.from(marketMap.values())
+    .map(x => ({ ...x, revenue: Number(x.revenue.toFixed(2)) }))
+    .sort((a, b) => b.orders - a.orders);
+
+  const forecast = await geminiService.generateSalesForecast({
+    recentWindows,
+    weeklyTotals,
+    topProducts,
+    topMarkets,
+    baseline,
+    lang,
+    apiKey: userDoc?.geminiApiKey || req.user?.geminiApiKey || process.env.GEMINI_API_KEY,
+    model: userDoc?.geminiModel || req.user?.geminiModel || geminiService.DEFAULT_MODEL
+  });
+
+  const payload = {
+    status: 'success',
+    data: {
+      forecast,
+      historical: recentWindows,
+      weeklyTotals,
+      generatedAt: new Date().toISOString()
+    }
+  };
+
+  if (salesForecastCache.size > 50) {
+    const firstKey = salesForecastCache.keys().next().value;
+    if (firstKey) salesForecastCache.delete(firstKey);
+  }
+  salesForecastCache.set(cacheKey, { payload, timestamp: Date.now() });
+
+  res.status(200).json(payload);
+});
