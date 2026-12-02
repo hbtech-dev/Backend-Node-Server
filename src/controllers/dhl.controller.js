@@ -88,7 +88,7 @@ exports.connectDhl = catchAsync(async (req, res, next) => {
       message: `DHL Shipping Integration (${user.dhlIntegration.isSandbox ? 'Sandbox' : 'Production'}) successfully configured.`,
       type: 'info',
       user: user._id
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   res.status(200).json({
@@ -243,7 +243,7 @@ exports.createShipment = catchAsync(async (req, res, next) => {
   if (user && typeof user.save === 'function') {
     user.subscription = user.subscription || {};
     user.subscription.labelsUsedThisMonth = (user.subscription.labelsUsedThisMonth || 0) + 1;
-    await user.save().catch(() => {});
+    await user.save().catch(() => { });
   }
 
   // Create notification safely
@@ -253,14 +253,14 @@ exports.createShipment = catchAsync(async (req, res, next) => {
       message: `DHL label & tracking (${dhlResult.trackingNumber}) generated for order ${order.orderNum}.`,
       type: 'success',
       user: user._id
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   // Auto-upload tracking to eBay if this is an eBay order
   const isEbay = (orderType && orderType.toLowerCase() === 'ebay') ||
-                 Boolean(order.ebayOrderId) ||
-                 (order.source && order.source.toLowerCase() === 'ebay') ||
-                 (order.orderNum && /^EBAY-/i.test(order.orderNum));
+    Boolean(order.ebayOrderId) ||
+    (order.source && order.source.toLowerCase() === 'ebay') ||
+    (order.orderNum && /^EBAY-/i.test(order.orderNum));
 
   if (isEbay) {
     uploadTrackingToEbay(user, order).catch(err => {
@@ -270,9 +270,9 @@ exports.createShipment = catchAsync(async (req, res, next) => {
 
   // Auto-upload tracking to Temu if this is a Temu order
   const isTemu = (orderType && orderType.toLowerCase() === 'temu') ||
-                 Boolean(order.temuOrderId) ||
-                 (order.source && order.source.toLowerCase() === 'temu') ||
-                 (order.orderNum && /^PO-/i.test(order.orderNum));
+    Boolean(order.temuOrderId) ||
+    (order.source && order.source.toLowerCase() === 'temu') ||
+    (order.orderNum && /^PO-/i.test(order.orderNum));
 
   if (isTemu) {
     const { uploadTrackingToTemu } = require('../services/temuSync.service');
@@ -369,8 +369,8 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
 
       // Auto-upload tracking to Temu if this is a Temu order
       const isTemu = Boolean(order.temuOrderId) ||
-                     (order.source && order.source.toLowerCase() === 'temu') ||
-                     (order.orderNum && /^PO-/i.test(order.orderNum));
+        (order.source && order.source.toLowerCase() === 'temu') ||
+        (order.orderNum && /^PO-/i.test(order.orderNum));
 
       if (isTemu) {
         const { uploadTrackingToTemu } = require('../services/temuSync.service');
@@ -384,7 +384,7 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
   if (processedOrders.length > 0 && user && typeof user.save === 'function') {
     user.subscription = user.subscription || {};
     user.subscription.labelsUsedThisMonth = (user.subscription.labelsUsedThisMonth || 0) + processedOrders.length;
-    await user.save().catch(() => {});
+    await user.save().catch(() => { });
   }
 
   res.status(200).json({
@@ -497,8 +497,8 @@ exports.markPrinted = catchAsync(async (req, res, next) => {
 
         // Auto-upload tracking to Temu if this is a Temu order that now has a tracking number
         const isTemu = Boolean(order.temuOrderId) ||
-                       (order.source && order.source.toLowerCase() === 'temu') ||
-                       (order.orderNum && /^PO-/i.test(order.orderNum));
+          (order.source && order.source.toLowerCase() === 'temu') ||
+          (order.orderNum && /^PO-/i.test(order.orderNum));
 
         if (isTemu) {
           const { uploadTrackingToTemu } = require('../services/temuSync.service');
@@ -508,8 +508,8 @@ exports.markPrinted = catchAsync(async (req, res, next) => {
         }
 
         const isEbay = Boolean(order.ebayOrderId) ||
-                       (order.source && order.source.toLowerCase() === 'ebay') ||
-                       (order.orderNum && /^EBAY-/i.test(order.orderNum));
+          (order.source && order.source.toLowerCase() === 'ebay') ||
+          (order.orderNum && /^EBAY-/i.test(order.orderNum));
 
         if (isEbay) {
           uploadTrackingToEbay(user, order).catch(err => {
