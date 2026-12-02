@@ -38,6 +38,9 @@ exports.getDhlStatus = catchAsync(async (req, res, next) => {
       dhlIntegration: {
         isConnected,
         apiKey,
+        hasApiSecret: Boolean(dhlConfig.apiSecret),
+        gkpUser: dhlConfig.gkpUser || '',
+        hasGkpPassword: Boolean(dhlConfig.gkpPassword),
         accountNumber: dhlConfig.accountNumber || '',
         isSandbox: dhlConfig.isSandbox !== undefined ? dhlConfig.isSandbox : false,
         productType: dhlConfig.productType || 'V01PAK',
@@ -55,14 +58,20 @@ exports.connectDhl = catchAsync(async (req, res, next) => {
   }
 
   const user = await resolveUser(req);
+  const prev = user.dhlIntegration || {};
+  const trimmedApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  const trimmedApiSecret = typeof apiSecret === 'string' ? apiSecret.trim() : '';
+  const trimmedGkpUser = typeof gkpUser === 'string' ? gkpUser.trim() : undefined;
+  const trimmedGkpPassword = typeof gkpPassword === 'string' ? gkpPassword.trim() : '';
+  const trimmedAccountNumber = typeof accountNumber === 'string' ? accountNumber.trim() : '';
 
   user.dhlIntegration = {
     isConnected: true,
-    apiKey: apiKey || '',
-    apiSecret: apiSecret || '',
-    gkpUser: gkpUser !== undefined ? gkpUser : (user.dhlIntegration?.gkpUser || ''),
-    gkpPassword: gkpPassword !== undefined ? gkpPassword : (user.dhlIntegration?.gkpPassword || ''),
-    accountNumber: accountNumber || '',
+    apiKey: trimmedApiKey || prev.apiKey || '',
+    apiSecret: trimmedApiSecret || prev.apiSecret || '',
+    gkpUser: trimmedGkpUser !== undefined ? trimmedGkpUser : (prev.gkpUser || ''),
+    gkpPassword: trimmedGkpPassword || prev.gkpPassword || '',
+    accountNumber: trimmedAccountNumber || '',
     isSandbox: isSandbox !== undefined ? Boolean(isSandbox) : (process.env.DHL_IS_SANDBOX === 'true'),
     productType: productType || 'V01PAK',
     lastTestedAt: new Date()
@@ -86,7 +95,17 @@ exports.connectDhl = catchAsync(async (req, res, next) => {
     status: 'success',
     message: 'DHL API credentials successfully saved and activated!',
     data: {
-      dhlIntegration: user.dhlIntegration
+      dhlIntegration: {
+        isConnected: user.dhlIntegration.isConnected,
+        apiKey: user.dhlIntegration.apiKey,
+        hasApiSecret: Boolean(user.dhlIntegration.apiSecret),
+        gkpUser: user.dhlIntegration.gkpUser || '',
+        hasGkpPassword: Boolean(user.dhlIntegration.gkpPassword),
+        accountNumber: user.dhlIntegration.accountNumber || '',
+        isSandbox: user.dhlIntegration.isSandbox,
+        productType: user.dhlIntegration.productType,
+        lastTestedAt: user.dhlIntegration.lastTestedAt
+      }
     }
   });
 });
@@ -98,6 +117,8 @@ exports.disconnectDhl = catchAsync(async (req, res, next) => {
     isConnected: false,
     apiKey: '',
     apiSecret: '',
+    gkpUser: '',
+    gkpPassword: '',
     accountNumber: '',
     isSandbox: true,
     productType: 'V01PAK',
