@@ -120,7 +120,7 @@ exports.disconnectDhl = catchAsync(async (req, res, next) => {
     gkpUser: '',
     gkpPassword: '',
     accountNumber: '',
-    isSandbox: true,
+    isSandbox: false,
     productType: 'V01PAK',
     lastTestedAt: null
   };
@@ -133,23 +133,51 @@ exports.disconnectDhl = catchAsync(async (req, res, next) => {
     status: 'success',
     message: 'DHL API disconnected.',
     data: {
-      dhlIntegration: user.dhlIntegration
+      dhlIntegration: {
+        isConnected: false,
+        apiKey: '',
+        hasApiSecret: false,
+        gkpUser: '',
+        hasGkpPassword: false,
+        accountNumber: '',
+        isSandbox: false,
+        productType: 'V01PAK',
+        lastTestedAt: null
+      }
     }
   });
 });
 
 exports.testConnection = catchAsync(async (req, res, next) => {
   const user = await resolveUser(req);
-  const result = await dhlService.testDHLConnection(user.dhlIntegration || {});
+  const saved = user.dhlIntegration || {};
+  const body = req.body || {};
+
+  const mergedConfig = {
+    apiKey: (typeof body.apiKey === 'string' && body.apiKey.trim()) ? body.apiKey.trim() : (saved.apiKey || ''),
+    apiSecret: (typeof body.apiSecret === 'string' && body.apiSecret.trim()) ? body.apiSecret.trim() : (saved.apiSecret || ''),
+    gkpUser: (typeof body.gkpUser === 'string' && body.gkpUser.trim()) ? body.gkpUser.trim() : (saved.gkpUser || ''),
+    gkpPassword: (typeof body.gkpPassword === 'string' && body.gkpPassword.trim()) ? body.gkpPassword.trim() : (saved.gkpPassword || ''),
+    accountNumber: (typeof body.accountNumber === 'string' && body.accountNumber.trim()) ? body.accountNumber.trim() : (saved.accountNumber || ''),
+    productType: (typeof body.productType === 'string' && body.productType.trim()) ? body.productType.trim() : (saved.productType || 'V01PAK'),
+    isSandbox: body.isSandbox !== undefined ? Boolean(body.isSandbox) : (saved.apiKey ? Boolean(saved.isSandbox) : false)
+  };
+
+  if (!mergedConfig.apiKey) {
+    return next(new AppError('❌ DHL is not configured yet for this account. Enter your API Key, GKP Username/Password, and Billing Number first.', 400));
+  }
+
+  const result = await dhlService.testDHLConnection(mergedConfig);
 
   if (!result.success) {
     return next(new AppError(result.message || 'DHL live connection test failed.', 400));
   }
 
-  user.dhlIntegration = user.dhlIntegration || {};
-  user.dhlIntegration.lastTestedAt = new Date();
-  if (typeof user.save === 'function') {
-    await user.save();
+  if (saved.isConnected && saved.apiKey) {
+    user.dhlIntegration.lastTestedAt = new Date();
+    if (typeof user.save === 'function') {
+      await user.save();
+    }
   }
 
   res.status(200).json({
