@@ -53,48 +53,134 @@ exports.testDHLConnection = async (userDhlConfig = {}) => {
     };
   }
 
-  const authHeader = 'Basic ' + Buffer.from(`${config.apiKey}:${config.apiSecret || ''}`).toString('base64');
-
-  const testEndpoints = config.isSandbox ? [
-    { url: 'https://api-sandbox.dhl.com/parcel/de/shipping/v2/orders', name: 'DHL Parcel Germany Sandbox' },
-    { url: 'https://api-sandbox.dhl.com/express/v1/rates?originCountryCode=DE&originCity=Dortmund&destinationCountryCode=DE&destinationCity=Berlin&weight=0.5', name: 'DHL Express Sandbox' }
-  ] : [
-    { url: 'https://api-eu.dhl.com/parcel/de/shipping/v2/orders', name: 'DHL Parcel Germany Production' },
-    { url: 'https://express.api.dhl.com/mydhlapi/v1/rates?originCountryCode=DE&originCity=Dortmund&destinationCountryCode=DE&destinationCity=Berlin&weight=0.5', name: 'DHL Express Production' }
-  ];
-
-  let liveSuccess = false;
-
-  for (const ep of testEndpoints) {
-    try {
-      const response = await httpFetch(ep.url, {
-        method: 'GET',
-        headers: {
-          'Authorization': authHeader,
-          'DHL-API-Key': config.apiKey,
-          'dhl-api-key': config.apiKey,
-          'Accept': 'application/json'
-        },
-        timeout: 8000
-      });
-
-      // 200, 201, 400 (bad query parameters), 422 (validation error) mean AUTHENTICATION PASSED!
-      if (response.ok || response.status === 200 || response.status === 201 || response.status === 400 || response.status === 422) {
-        liveSuccess = true;
-        break;
-      }
-    } catch (_) {
-      /* ignore network timeout */
-    }
-  }
-
+  const gkpUser = (userDhlConfig.gkpUser || '').trim();
+  const gkpPass = (userDhlConfig.gkpPassword || '').trim();
   const maskedKey = `${config.apiKey.slice(0, 6)}...${config.apiKey.slice(-4)}`;
   const ekpInfo = config.accountNumber ? ` (EKP: ${config.accountNumber})` : '';
 
+  let liveSuccess = false;
+  let dhlErrorDetail = '';
+
+  // 1. Parcel DE Shipping v2 dry-run validation (?validate=true -> creates NO label, charges NOTHING)
+  if (gkpUser && gkpPass) {
+    try {
+      const baseEkp = (config.accountNumber || '').slice(0, 10);
+      const validProducts = new Set(['V01PAK', 'V62KP', 'V53WPAK', 'V66WPI']);
+      const testProduct = validProducts.has(config.productType) ? config.productType : 'V62KP';
+      const isIntlProduct = testProduct === 'V53WPAK' || testProduct === 'V66WPI';
+      const productSuffix = testProduct === 'V01PAK' ? '0101'
+        : testProduct === 'V62KP' ? '6201'
+          : testProduct === 'V53WPAK' ? '5301'
+            : '6601';
+      const testBillingNumber = (config.accountNumber && config.accountNumber.length === 14 && config.accountNumber.endsWith(productSuffix.slice(0, 2) + config.accountNumber.slice(-2)))
+        ? config.accountNumber
+        : (baseEkp.length === 10 ? `${baseEkp}${productSuffix}` : config.accountNumber);
+
+      const validateUrl = (config.isSandbox
+        ? 'https://api-sandbox.dhl.com/parcel/de/shipping/v2/orders'
+        : 'https://api-eu.dhl.com/parcel/de/shipping/v2/orders') + '?validate=true';
+
+      const gkpAuthHeader = 'Basic ' + Buffer.from(`${gkpUser}:${gkpPass}`).toString('base64');
+      const dryRunPayload = {
+        profile: 'STANDARD_GRUPPENPROFIL',
+        shipments: [{
+          product: testProduct,
+          billingNumber: testBillingNumber,
+          refNo: 'CONN-TEST',
+          shipper: {
+            name1: 'Test Shipper',
+            addressStreet: 'Clarenberg 1',
+            postalCode: '44263',
+            city: 'Dortmund',
+            country: 'DEU'
+          },
+          consignee: isIntlProduct ? {
+            name1: 'Jean Dupont',
+            addressStreet: '10 Rue de Rivoli',
+            postalCode: '75001',
+            city: 'Paris',
+            country: 'FRA'
+          } : {
+            name1: 'Max Mustermann',
+            addressStreet: 'Unter den Linden 1',
+            postalCode: '10117',
+            city: 'Berlin',
+            country: 'DEU'
+          },
+          details: {
+            weight: { uom: 'kg', value: 0.2 }
+          }
+        }]
+      };
+
+      const v2Res = await httpFetch(validateUrl, {
+        method: 'POST',
+        headers: {
+          'Authorization': gkpAuthHeader,
+          'dhl-api-key': config.apiKey,
+          'DHL-API-Key': config.apiKey,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify(dryRunPayload),
+        timeout: 10000
+      });
+
+      const v2Data = await v2Res.json().catch(() => ({}));
+      if (v2Res.ok || v2Res.status === 200) {
+        liveSuccess = true;
+      } else if (v2Res.status === 401 || v2Res.status === 403) {
+        dhlErrorDetail = v2Data.detail || v2Data.title || `HTTP ${v2Res.status} Unauthorized`;
+      } else {
+        const firstMsg = v2Data?.items?.[0]?.validationMessages?.[0]?.validationMessage;
+        dhlErrorDetail = firstMsg || v2Data.detail || v2Data.title || `HTTP ${v2Res.status}`;
+      }
+    } catch (err) {
+      dhlErrorDetail = err.message || 'Network timeout';
+    }
+  }
+
+  // 2. Fallback check (Express / accounts without GKP credentials)
+  if (!liveSuccess && !(gkpUser && gkpPass)) {
+    const authHeader = 'Basic ' + Buffer.from(`${config.apiKey}:${config.apiSecret || ''}`).toString('base64');
+
+    const testEndpoints = config.isSandbox ? [
+      { url: 'https://api-sandbox.dhl.com/parcel/de/shipping/v2/orders', name: 'DHL Parcel Germany Sandbox' },
+      { url: 'https://api-sandbox.dhl.com/express/v1/rates?originCountryCode=DE&originCity=Dortmund&destinationCountryCode=DE&destinationCity=Berlin&weight=0.5', name: 'DHL Express Sandbox' }
+    ] : [
+      { url: 'https://api-eu.dhl.com/parcel/de/shipping/v2/orders', name: 'DHL Parcel Germany Production' },
+      { url: 'https://express.api.dhl.com/mydhlapi/v1/rates?originCountryCode=DE&originCity=Dortmund&destinationCountryCode=DE&destinationCity=Berlin&weight=0.5', name: 'DHL Express Production' }
+    ];
+
+    for (const ep of testEndpoints) {
+      try {
+        const response = await httpFetch(ep.url, {
+          method: 'GET',
+          headers: {
+            'Authorization': authHeader,
+            'DHL-API-Key': config.apiKey,
+            'dhl-api-key': config.apiKey,
+            'Accept': 'application/json'
+          },
+          timeout: 8000
+        });
+
+        // 200, 201, 400 (bad query parameters), 422 (validation error) mean AUTHENTICATION PASSED!
+        if (response.ok || response.status === 200 || response.status === 201 || response.status === 400 || response.status === 422) {
+          liveSuccess = true;
+          break;
+        }
+      } catch (_) {
+        /* ignore network timeout */
+      }
+    }
+  }
+
   if (!liveSuccess) {
+    const detailSuffix = dhlErrorDetail ? ` (${dhlErrorDetail})` : '';
     return {
       success: false,
-      message: `❌ DHL live API connection failed for ${maskedKey}${ekpInfo} in ${modeText} mode. Please verify your API Key, API Secret, and Billing Number.`,
+      message: `❌ DHL live API connection failed for ${maskedKey}${ekpInfo} in ${modeText} mode${detailSuffix}. Please verify your API Key, GKP Username/Password, and Billing Number.`,
       config: { isSandbox: config.isSandbox, accountNumber: config.accountNumber },
       liveSuccess: false
     };
