@@ -25,6 +25,25 @@ const inventoryItemSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'Quantity cannot be negative']
     },
+    expectedQuantity: {
+      type: Number,
+      default: 1000,
+      min: [0, 'Expected quantity cannot be negative']
+    },
+    scannedQuantity: {
+      type: Number,
+      default: 0,
+      min: [0, 'Scanned quantity cannot be negative']
+    },
+    activeBatchId: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    lastCountScannedAt: {
+      type: Date,
+      default: null
+    },
     barcode: {
       type: String,
       trim: true,
@@ -131,6 +150,7 @@ const inventoryItemSchema = new mongoose.Schema(
 );
 
 inventoryItemSchema.index({ user: 1, productName: 1 });
+inventoryItemSchema.index({ user: 1, sku: 1 });
 inventoryItemSchema.index({ user: 1, barcode: 1 });
 inventoryItemSchema.index({ user: 1, rfidTag: 1 });
 inventoryItemSchema.index({ user: 1, createdAt: -1 });

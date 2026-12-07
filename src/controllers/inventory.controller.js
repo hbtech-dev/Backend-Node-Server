@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const InventoryItem = require('../models/inventoryItem.model');
 const ProductScanLog = require('../models/productScanLog.model');
@@ -245,6 +246,7 @@ exports.createInventoryItem = catchAsync(async (req, res, next) => {
     sku,
     barcode,
     quantity,
+    expectedQuantity,
     rfidTag,
     category,
     location,
@@ -262,11 +264,16 @@ exports.createInventoryItem = catchAsync(async (req, res, next) => {
   }
 
   const qty = Math.max(0, parseInt(quantity, 10) || 0);
+  const expQty = expectedQuantity !== undefined && expectedQuantity !== ''
+    ? Math.max(1, parseInt(expectedQuantity, 10) || 1000)
+    : 1000;
   const minThreshold = parseInt(minStockThreshold, 10) || 5;
   const status = computeStatus(qty, minThreshold);
 
+  const cleanSku = (sku || '').trim();
   const cleanBarcode = (barcode || rfidTag || '').trim();
   const cleanRfid = (rfidTag || cleanBarcode).trim();
+  const todayBatch = `BATCH-${new Date().toISOString().slice(0, 10)}`;
 
   let formattedLabelTemplate = undefined;
   if (labelTemplate && typeof labelTemplate === 'object') {
@@ -289,9 +296,12 @@ exports.createInventoryItem = catchAsync(async (req, res, next) => {
   const item = await InventoryItem.create({
     user: req.user.id,
     productName: productName.trim(),
-    sku: (sku || '').trim(),
+    sku: cleanSku,
     barcode: cleanBarcode,
     quantity: qty,
+    expectedQuantity: expQty,
+    scannedQuantity: 0,
+    activeBatchId: (batchNumber || '').trim() || todayBatch,
     rfidTag: cleanRfid,
     category: (category || 'General').trim(),
     location: (location || 'Shelf A-04').trim(),
@@ -329,6 +339,8 @@ exports.updateInventoryItem = catchAsync(async (req, res, next) => {
     sku,
     barcode,
     quantity,
+    expectedQuantity,
+    scannedQuantity,
     rfidTag,
     category,
     location,
@@ -343,6 +355,12 @@ exports.updateInventoryItem = catchAsync(async (req, res, next) => {
 
   if (productName !== undefined) item.productName = productName.trim();
   if (sku !== undefined) item.sku = sku.trim();
+  if (expectedQuantity !== undefined && expectedQuantity !== '') {
+    item.expectedQuantity = Math.max(1, parseInt(expectedQuantity, 10) || 1000);
+  }
+  if (scannedQuantity !== undefined && scannedQuantity !== '') {
+    item.scannedQuantity = Math.max(0, parseInt(scannedQuantity, 10) || 0);
+  }
   if (category !== undefined) item.category = category.trim();
   if (location !== undefined) item.location = location.trim();
   if (unitPrice !== undefined) item.unitPrice = Math.max(0, parseFloat(unitPrice) || 0);
@@ -2301,4 +2319,397 @@ exports.getPrintedSalesForecast = catchAsync(async (req, res, next) => {
   salesForecastCache.set(cacheKey, { payload, timestamp: Date.now() });
 
   res.status(200).json(payload);
+});
+
+// ============================================================================
+// STATIC SKU BARCODE / QR SCAN-COUNTING FEATURE
+// ============================================================================
+
+const escapeRegex = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * POST /api/v1/inventory/scan-count
+ * Reads a static plain-text UTF-8 SKU (from Code 128 or QR Code),
+ * validates cooldown & batch limit, atomically increments scannedQuantity (+1),
+ * and logs an individual scan event row with virtual unit_sequence_number (1..N).
+ */
+exports.scanStaticSkuCount = catchAsync(async (req, res, next) => {
+  const {
+    code,
+    sku,
+    stockAction = 'count_only',
+    allowOverScan = false,
+    cooldownMs = 1500,
+    scanMethod = 'scanner_gun',
+    barcodeFormat = 'CODE_128'
+  } = req.body || {};
+
+  const rawCode = String(code ?? sku ?? '').trim();
+  if (!rawCode) {
+    return next(new AppError('Scanned SKU / Barcode code is required.', 400));
+  }
+
+  const exactRegex = new RegExp(`^${escapeRegex(rawCode)}$`, 'i');
+
+  // 1. Look up product by exact SKU first (plain UTF-8, preserving hyphens like SKU-12345),
+  //    then fall back to exact barcode / rfidTag match.
+  let item = await InventoryItem.findOne({
+    user: req.user.id,
+    sku: exactRegex
+  });
+
+  if (!item) {
+    item = await InventoryItem.findOne({
+      user: req.user.id,
+      $or: [{ barcode: exactRegex }, { rfidTag: exactRegex }]
+    });
+  }
+
+  if (!item) {
+    return res.status(404).json({
+      status: 'fail',
+      code: 'SKU_NOT_FOUND',
+      message: `No inventory product found matching SKU "${rawCode}". Add this SKU ID to a product first.`,
+      data: { scannedCode: rawCode }
+    });
+  }
+
+  const now = new Date();
+  const effectiveCooldownMs = Math.min(Math.max(Number(cooldownMs) || 0, 0), 10000);
+
+  // 2. Server-side accidental double-scan cooldown guard
+  if (!allowOverScan && effectiveCooldownMs > 0 && item.lastCountScannedAt) {
+    const elapsedMs = now.getTime() - new Date(item.lastCountScannedAt).getTime();
+    if (elapsedMs >= 0 && elapsedMs < effectiveCooldownMs) {
+      const remainingMs = effectiveCooldownMs - elapsedMs;
+      return res.status(429).json({
+        status: 'fail',
+        code: 'COOLDOWN_ACTIVE',
+        message: `Duplicate scan blocked — cooldown active (${(remainingMs / 1000).toFixed(1)}s left).`,
+        data: {
+          remainingMs,
+          item,
+          scannedQuantity: item.scannedQuantity || 0,
+          expectedQuantity: item.expectedQuantity > 0 ? item.expectedQuantity : 1000
+        }
+      });
+    }
+  }
+
+  const expectedQty = item.expectedQuantity > 0 ? item.expectedQuantity : 1000;
+  const currentScanned = item.scannedQuantity || 0;
+
+  // 3. Batch Limit & Over-Scan protection
+  if (currentScanned >= expectedQty && !allowOverScan) {
+    return res.status(409).json({
+      status: 'fail',
+      code: 'OVER_SCAN_LIMIT',
+      message: `Batch limit reached (${currentScanned} / ${expectedQty}) for "${item.productName}". Over-scan blocked.`,
+      data: {
+        item,
+        scannedQuantity: currentScanned,
+        expectedQuantity: expectedQty,
+        isOverScan: true
+      }
+    });
+  }
+
+  const validStockAction = ['count_only', 'increment_stock', 'decrement_stock'].includes(stockAction)
+    ? stockAction
+    : 'count_only';
+
+  const batchId = item.activeBatchId || item.batchNumber || `BATCH-${now.toISOString().slice(0, 10)}`;
+  const previousStock = item.quantity || 0;
+
+  const incOps = {
+    scannedQuantity: 1,
+    totalScanCount: 1
+  };
+  let stockDelta = 0;
+  if (validStockAction === 'increment_stock') {
+    incOps.quantity = 1;
+    stockDelta = 1;
+  } else if (validStockAction === 'decrement_stock' && previousStock > 0) {
+    incOps.quantity = -1;
+    stockDelta = -1;
+  }
+
+  // 4. Atomic counter increment (race-condition safe)
+  const updatedItem = await InventoryItem.findOneAndUpdate(
+    { _id: item._id, user: req.user.id },
+    {
+      $inc: incOps,
+      $set: {
+        lastCountScannedAt: now,
+        lastScannedAt: now,
+        activeBatchId: batchId
+      }
+    },
+    { new: true }
+  );
+
+  if (!updatedItem) {
+    return next(new AppError('Failed to update product scan counter.', 500));
+  }
+
+  if (stockDelta !== 0) {
+    const nextStatus = computeStatus(updatedItem.quantity, updatedItem.minStockThreshold);
+    if (updatedItem.status !== nextStatus) {
+      updatedItem.status = nextStatus;
+      await updatedItem.save();
+    }
+  }
+
+  const unitSeq = updatedItem.scannedQuantity;
+  const isOverScan = unitSeq > expectedQty;
+  const isBatchComplete = unitSeq === expectedQty;
+  const scanId = `SCN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+  const ua = req.headers['user-agent'] || '';
+  const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || '';
+  const validMethod = ['camera_qr', 'camera_barcode', 'scanner_gun', 'in_app_scan', 'manual_lookup'].includes(scanMethod)
+    ? scanMethod
+    : 'scanner_gun';
+
+  // 5. Individual Scan Event Logging (separate transaction row per unit 1..1000+)
+  const scanLog = await ProductScanLog.create({
+    scanId,
+    user: req.user.id,
+    inventoryItem: updatedItem._id,
+    productName: updatedItem.productName,
+    sku: updatedItem.sku || rawCode,
+    barcode: updatedItem.barcode || rawCode,
+    scannedCode: rawCode,
+    unitNumber: unitSeq,
+    unitSequenceNumber: unitSeq,
+    expectedQuantity: expectedQty,
+    batchId,
+    scanMode: 'static_sku_count',
+    stockAction: validStockAction,
+    isOverScan,
+    isUndone: false,
+    barcodeFormat: String(barcodeFormat || 'CODE_128').trim(),
+    previousStock,
+    remainingStock: updatedItem.quantity,
+    deviceType: validMethod === 'scanner_gun' ? 'Scanner Gun' : (/mobile|android|iphone|ipad/i.test(ua) ? 'Mobile' : 'Desktop'),
+    scanMethod: validMethod,
+    location: updatedItem.location || '',
+    ip,
+    userAgent: ua,
+    scannedAt: now
+  });
+
+  res.status(200).json({
+    status: 'success',
+    message: isOverScan
+      ? `Over-scan logged: Unit #${unitSeq} / ${expectedQty} for ${updatedItem.productName}`
+      : isBatchComplete
+        ? `Batch complete! Unit #${unitSeq} / ${expectedQty} scanned for ${updatedItem.productName}`
+        : `Scanned Unit #${unitSeq} / ${expectedQty} — ${updatedItem.productName}`,
+    data: {
+      scanLog,
+      item: updatedItem,
+      scanId,
+      productSku: updatedItem.sku || rawCode,
+      unitSequenceNumber: unitSeq,
+      scannedQuantity: unitSeq,
+      expectedQuantity: expectedQty,
+      remainingInBatch: Math.max(0, expectedQty - unitSeq),
+      batchId,
+      isBatchComplete,
+      isOverScan
+    }
+  });
+});
+
+/**
+ * GET /api/v1/inventory/scan-count/logs
+ * Retrieve individual scan-count transaction rows (filterable by itemId, sku, batchId)
+ */
+exports.getStaticSkuScanLogs = catchAsync(async (req, res, next) => {
+  const { itemId, sku, batchId, includeUndone = 'false', limit = 250, page = 1 } = req.query;
+
+  const filter = {
+    user: req.user.id,
+    scanMode: 'static_sku_count'
+  };
+
+  if (includeUndone !== 'true') {
+    filter.isUndone = { $ne: true };
+  }
+  if (itemId && mongoose.Types.ObjectId.isValid(itemId)) {
+    filter.inventoryItem = itemId;
+  }
+  if (sku && String(sku).trim()) {
+    filter.sku = new RegExp(escapeRegex(String(sku).trim()), 'i');
+  }
+  if (batchId && String(batchId).trim()) {
+    filter.batchId = String(batchId).trim();
+  }
+
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 250, 1), 2000);
+  const safePage = Math.max(parseInt(page, 10) || 1, 1);
+
+  const [logs, total] = await Promise.all([
+    ProductScanLog.find(filter)
+      .populate('user', 'email username fullName')
+      .sort({ scannedAt: -1, unitSequenceNumber: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    ProductScanLog.countDocuments(filter)
+  ]);
+
+  res.status(200).json({
+    status: 'success',
+    data: {
+      logs,
+      total,
+      page: safePage,
+      limit: safeLimit
+    }
+  });
+});
+
+/**
+ * POST /api/v1/inventory/:id/scan-count/undo
+ * Undo the most recent scan-count event for an inventory item
+ */
+exports.undoLastStaticSkuScan = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const item = await InventoryItem.findOne({ _id: id, user: req.user.id });
+  if (!item) {
+    return next(new AppError('Inventory item not found.', 404));
+  }
+
+  const lastLog = await ProductScanLog.findOne({
+    user: req.user.id,
+    inventoryItem: item._id,
+    scanMode: 'static_sku_count',
+    isUndone: { $ne: true }
+  }).sort({ scannedAt: -1, _id: -1 });
+
+  if (!lastLog && (item.scannedQuantity || 0) <= 0) {
+    return next(new AppError('No scan to undo for this product.', 400));
+  }
+
+  if (lastLog) {
+    lastLog.isUndone = true;
+    await lastLog.save();
+
+    if (lastLog.stockAction === 'increment_stock') {
+      item.quantity = Math.max(0, (item.quantity || 0) - 1);
+    } else if (lastLog.stockAction === 'decrement_stock') {
+      item.quantity = (item.quantity || 0) + 1;
+    }
+  }
+
+  item.scannedQuantity = Math.max(0, (item.scannedQuantity || 0) - 1);
+  item.lastCountScannedAt = null;
+  item.status = computeStatus(item.quantity, item.minStockThreshold);
+  await item.save();
+
+  res.status(200).json({
+    status: 'success',
+    message: `Undid Unit #${lastLog?.unitSequenceNumber || item.scannedQuantity + 1}. Counter is now ${item.scannedQuantity} / ${item.expectedQuantity || 1000}.`,
+    data: {
+      item,
+      undoneLog: lastLog
+    }
+  });
+});
+
+/**
+ * POST /api/v1/inventory/:id/scan-count/reset
+ * Start a fresh batch count (resets scannedQuantity to 0, assigns new batchId, preserves historical logs)
+ */
+exports.resetStaticSkuBatch = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const { expectedQuantity, batchId } = req.body || {};
+
+  const item = await InventoryItem.findOne({ _id: id, user: req.user.id });
+  if (!item) {
+    return next(new AppError('Inventory item not found.', 404));
+  }
+
+  const now = new Date();
+  const generatedBatch = `BATCH-${now.toISOString().slice(0, 10)}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+
+  item.scannedQuantity = 0;
+  item.lastCountScannedAt = null;
+  item.activeBatchId = (batchId && String(batchId).trim()) ? String(batchId).trim() : generatedBatch;
+  if (expectedQuantity !== undefined && expectedQuantity !== '') {
+    item.expectedQuantity = Math.max(1, parseInt(expectedQuantity, 10) || 1000);
+  }
+  await item.save();
+
+  res.status(200).json({
+    status: 'success',
+    message: `Batch count reset to 0 / ${item.expectedQuantity} (${item.activeBatchId}). Previous scan logs are preserved.`,
+    data: { item }
+  });
+});
+
+/**
+ * GET /api/v1/inventory/sku-suggestions
+ * Returns distinct SKU IDs + product names + variations from Temu/eBay orders
+ * so the user can assign SKU IDs (e.g. 59418456626411) to Inventory products in 1 click.
+ */
+exports.getOrderSkuSuggestions = catchAsync(async (req, res, next) => {
+  const TemuOrder = require('../models/temuOrder.model');
+  const EbayOrder = require('../models/ebayOrder.model');
+
+  const userObjId = mongoose.Types.ObjectId.isValid(req.user.id)
+    ? new mongoose.Types.ObjectId(req.user.id)
+    : req.user.id;
+
+  const [temuOrders, ebayOrders] = await Promise.all([
+    TemuOrder.find({ user: userObjId })
+      .select('sku articleName variation productImage items')
+      .sort({ createdAt: -1 })
+      .limit(800)
+      .lean(),
+    EbayOrder.find({ user: userObjId })
+      .select('sku articleName variation productImage items')
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean()
+  ]);
+
+  const skuMap = new Map();
+  const addEntry = (skuVal, nameVal, varVal, imgVal) => {
+    const cleanSku = String(skuVal || '').trim();
+    if (!cleanSku) return;
+    if (!skuMap.has(cleanSku)) {
+      skuMap.set(cleanSku, {
+        sku: cleanSku,
+        productName: String(nameVal || '').trim(),
+        variation: String(varVal || '').trim(),
+        productImage: imgVal || '',
+        occurrences: 1
+      });
+    } else {
+      const existing = skuMap.get(cleanSku);
+      existing.occurrences += 1;
+      if (!existing.productImage && imgVal) existing.productImage = imgVal;
+      if (!existing.variation && varVal) existing.variation = String(varVal).trim();
+    }
+  };
+
+  for (const ord of [...temuOrders, ...ebayOrders]) {
+    if (Array.isArray(ord.items) && ord.items.length > 0) {
+      for (const it of ord.items) {
+        addEntry(it.sku || ord.sku, it.articleName || ord.articleName, it.variation || ord.variation, it.productImage || ord.productImage);
+      }
+    } else {
+      addEntry(ord.sku, ord.articleName, ord.variation, ord.productImage);
+    }
+  }
+
+  const suggestions = Array.from(skuMap.values()).sort((a, b) => b.occurrences - a.occurrences);
+
+  res.status(200).json({
+    status: 'success',
+    data: { suggestions }
+  });
 });

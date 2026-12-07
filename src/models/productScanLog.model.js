@@ -2,6 +2,12 @@ const mongoose = require('mongoose');
 
 const productScanLogSchema = new mongoose.Schema(
   {
+    scanId: {
+      type: String,
+      trim: true,
+      default: '',
+      index: true
+    },
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -22,7 +28,8 @@ const productScanLogSchema = new mongoose.Schema(
     sku: {
       type: String,
       default: '',
-      trim: true
+      trim: true,
+      index: true
     },
     barcode: {
       type: String,
@@ -34,6 +41,45 @@ const productScanLogSchema = new mongoose.Schema(
       type: Number,
       default: null,
       index: true
+    },
+    unitSequenceNumber: {
+      type: Number,
+      default: null,
+      index: true
+    },
+    expectedQuantity: {
+      type: Number,
+      default: null
+    },
+    batchId: {
+      type: String,
+      default: '',
+      trim: true,
+      index: true
+    },
+    scanMode: {
+      type: String,
+      enum: ['standard', 'static_sku_count'],
+      default: 'standard',
+      index: true
+    },
+    stockAction: {
+      type: String,
+      enum: ['count_only', 'increment_stock', 'decrement_stock'],
+      default: 'count_only'
+    },
+    isOverScan: {
+      type: Boolean,
+      default: false
+    },
+    isUndone: {
+      type: Boolean,
+      default: false
+    },
+    barcodeFormat: {
+      type: String,
+      default: '',
+      trim: true
     },
     scannedCode: {
       type: String,
@@ -74,7 +120,7 @@ const productScanLogSchema = new mongoose.Schema(
     },
     scanMethod: {
       type: String,
-      enum: ['camera_qr', 'scanner_gun', 'in_app_scan', 'manual_lookup'],
+      enum: ['camera_qr', 'camera_barcode', 'scanner_gun', 'in_app_scan', 'manual_lookup'],
       default: 'camera_qr'
     },
     location: {
@@ -95,6 +141,8 @@ const productScanLogSchema = new mongoose.Schema(
 productScanLogSchema.index({ user: 1, scannedAt: -1 });
 productScanLogSchema.index({ inventoryItem: 1, scannedAt: -1 });
 productScanLogSchema.index({ user: 1, deviceType: 1 });
+productScanLogSchema.index({ user: 1, scanMode: 1, scannedAt: -1 });
+productScanLogSchema.index({ user: 1, inventoryItem: 1, batchId: 1, unitSequenceNumber: -1 });
 
 module.exports = mongoose.model('ProductScanLog', productScanLogSchema);
 
