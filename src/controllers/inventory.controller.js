@@ -2713,3 +2713,267 @@ exports.getOrderSkuSuggestions = catchAsync(async (req, res, next) => {
     data: { suggestions }
   });
 });
+
+/**
+ * POST /api/v1/inventory/sync-from-orders
+ * 1-click import of distinct products & exact Temu/eBay SKU IDs from the user's orders
+ * into InventoryItem (skips SKUs already in Inventory; never duplicates).
+ */
+exports.syncProductsFromOrders = catchAsync(async (req, res, next) => {
+  const TemuOrder = require('../models/temuOrder.model');
+  const EbayOrder = require('../models/ebayOrder.model');
+
+  const userObjId = mongoose.Types.ObjectId.isValid(req.user.id)
+    ? new mongoose.Types.ObjectId(req.user.id)
+    : req.user.id;
+
+  const [temuOrders, ebayOrders, existingItems] = await Promise.all([
+    TemuOrder.find({ user: userObjId })
+      .select('sku articleName variation totalPrice quantity items')
+      .sort({ createdAt: -1 })
+      .lean(),
+    EbayOrder.find({ user: userObjId })
+      .select('sku articleName variation totalPrice quantity items')
+      .sort({ createdAt: -1 })
+      .lean(),
+    InventoryItem.find({ user: req.user.id }).select('sku barcode').lean()
+  ]);
+
+  const existingSkuSet = new Set();
+  for (const it of existingItems) {
+    if (it.sku && String(it.sku).trim()) existingSkuSet.add(String(it.sku).trim().toLowerCase());
+    if (it.barcode && String(it.barcode).trim()) existingSkuSet.add(String(it.barcode).trim().toLowerCase());
+  }
+
+  const skuMap = new Map();
+  const collectSku = (skuVal, nameVal, varVal, priceVal) => {
+    const cleanSku = String(skuVal || '').trim();
+    if (!cleanSku) return;
+    const key = cleanSku.toLowerCase();
+    if (skuMap.has(key)) return;
+    const cleanName = String(nameVal || '').trim() || `Product ${cleanSku}`;
+    const cleanVar = String(varVal || '').trim();
+    const displayName = (cleanVar && cleanVar.toLowerCase() !== 'standard' && !cleanName.toLowerCase().includes(cleanVar.toLowerCase()))
+      ? `${cleanName} (${cleanVar})`
+      : cleanName;
+    skuMap.set(key, {
+      sku: cleanSku,
+      productName: displayName.slice(0, 180),
+      unitPrice: Number(priceVal) > 0 ? Number(priceVal) : 0
+    });
+  };
+
+  for (const ord of [...temuOrders, ...ebayOrders]) {
+    if (Array.isArray(ord.items) && ord.items.length > 0) {
+      for (const it of ord.items) {
+        collectSku(it.sku || ord.sku, it.articleName || ord.articleName, it.variation || ord.variation, it.price || ord.totalPrice);
+      }
+    } else {
+      collectSku(ord.sku, ord.articleName, ord.variation, ord.totalPrice);
+    }
+  }
+
+  const todayBatch = `BATCH-${new Date().toISOString().slice(0, 10)}`;
+  const docsToInsert = [];
+  let skippedCount = 0;
+
+  for (const [key, entry] of skuMap.entries()) {
+    if (existingSkuSet.has(key)) {
+      skippedCount++;
+      continue;
+    }
+    docsToInsert.push({
+      user: req.user.id,
+      productName: entry.productName,
+      sku: entry.sku,
+      barcode: entry.sku,
+      rfidTag: entry.sku,
+      quantity: 0,
+      expectedQuantity: 1000,
+      scannedQuantity: 0,
+      activeBatchId: todayBatch,
+      category: 'Synced from Orders',
+      location: 'Shelf A-01',
+      unitPrice: entry.unitPrice,
+      minStockThreshold: 5,
+      status: 'out_of_stock',
+      notes: `Auto-imported SKU ID ${entry.sku} from Temu/eBay orders`
+    });
+  }
+
+  let createdItems = [];
+  if (docsToInsert.length > 0) {
+    createdItems = await InventoryItem.insertMany(docsToInsert, { ordered: false });
+  }
+
+  res.status(200).json({
+    status: 'success',
+    message: createdItems.length > 0
+      ? `Synced ${createdItems.length} new product SKU(s) from your orders (${skippedCount} already existed).`
+      : `All ${skippedCount} order SKU(s) are already in your Inventory.`,
+    data: {
+      createdCount: createdItems.length,
+      skippedCount,
+      totalOrderSkus: skuMap.size,
+      items: createdItems
+    }
+  });
+});
+
+/**
+ * POST /api/v1/inventory/verify-order-sku
+ * Packing verification:
+ * 1) Pass { orderQuery } (Order ID like PO-050-... or Tracking #) to load expected product(s) & SKU(s).
+ * 2) Pass { orderQuery, scannedSku, deductStock } to verify the bottle's static SKU matches that order.
+ */
+exports.verifyOrderBySku = catchAsync(async (req, res, next) => {
+  const TemuOrder = require('../models/temuOrder.model');
+  const EbayOrder = require('../models/ebayOrder.model');
+
+  const { orderQuery = '', scannedSku = '', deductStock = false } = req.body || {};
+  const cleanOrder = String(orderQuery || '').trim();
+  const cleanSku = String(scannedSku || '').trim();
+
+  if (!cleanOrder) {
+    return next(new AppError('Order ID or Tracking Number is required.', 400));
+  }
+
+  const userObjId = mongoose.Types.ObjectId.isValid(req.user.id)
+    ? new mongoose.Types.ObjectId(req.user.id)
+    : req.user.id;
+
+  const exactOrderRegex = new RegExp(`^${escapeRegex(cleanOrder)}$`, 'i');
+  const query = {
+    user: userObjId,
+    $or: [
+      { orderNum: exactOrderRegex },
+      { temuOrderId: exactOrderRegex },
+      { tracking: exactOrderRegex },
+      { trackingNum: exactOrderRegex }
+    ]
+  };
+
+  let order = await TemuOrder.findOne(query).lean();
+  let source = 'Temu';
+  if (!order) {
+    order = await EbayOrder.findOne(query).lean();
+    source = 'eBay';
+  }
+
+  if (!order) {
+    return res.status(404).json({
+      status: 'fail',
+      code: 'ORDER_NOT_FOUND',
+      message: `No order found matching "${cleanOrder}".`
+    });
+  }
+
+  const orderItems = (Array.isArray(order.items) && order.items.length > 0)
+    ? order.items.map(it => ({
+        articleName: it.articleName || order.articleName || 'Product',
+        variation: it.variation || order.variation || '',
+        sku: String(it.sku || order.sku || '').trim(),
+        quantity: Number(it.quantity || 1),
+        physicalUnits: Number(it.physicalUnits || it.quantity || 1),
+        productImage: it.productImage || order.productImage || ''
+      }))
+    : [{
+        articleName: order.articleName || 'Product',
+        variation: order.variation || '',
+        sku: String(order.sku || '').trim(),
+        quantity: Number(order.orderedQuantity || order.quantity || 1),
+        physicalUnits: Number(order.quantity || 1),
+        productImage: order.productImage || ''
+      }];
+
+  const orderSummary = {
+    orderNum: order.orderNum || order.temuOrderId || cleanOrder,
+    source,
+    customerName: order.customerName || order.buyerName || '',
+    country: order.country || '',
+    status: order.status || '',
+    tracking: order.tracking || order.trackingNum || '',
+    items: orderItems
+  };
+
+  // Step 1 only: just look up the order & its expected SKUs
+  if (!cleanSku) {
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        stage: 'order_loaded',
+        order: orderSummary
+      }
+    });
+  }
+
+  // Step 2: verify scanned bottle SKU against the order's expected SKUs
+  const matchedItem = orderItems.find(
+    it => it.sku && it.sku.toLowerCase() === cleanSku.toLowerCase()
+  );
+
+  if (!matchedItem) {
+    const expectedSkus = orderItems.map(it => it.sku).filter(Boolean);
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        stage: 'verified',
+        matched: false,
+        scannedSku: cleanSku,
+        expectedSkus,
+        order: orderSummary,
+        message: `WRONG PRODUCT! Scanned SKU "${cleanSku}" does not belong to Order ${orderSummary.orderNum} (expected: ${expectedSkus.join(', ') || 'none'}).`
+      }
+    });
+  }
+
+  let updatedInventoryItem = null;
+  if (deductStock) {
+    const exactSkuRegex = new RegExp(`^${escapeRegex(cleanSku)}$`, 'i');
+    const invItem = await InventoryItem.findOne({
+      user: req.user.id,
+      $or: [{ sku: exactSkuRegex }, { barcode: exactSkuRegex }]
+    });
+    if (invItem) {
+      const prevStock = invItem.quantity || 0;
+      if (prevStock > 0) {
+        invItem.quantity = prevStock - 1;
+        invItem.status = computeStatus(invItem.quantity, invItem.minStockThreshold);
+      }
+      invItem.lastScannedAt = new Date();
+      await invItem.save();
+      updatedInventoryItem = invItem;
+
+      await ProductScanLog.create({
+        scanId: `PCK-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        user: req.user.id,
+        inventoryItem: invItem._id,
+        productName: invItem.productName,
+        sku: invItem.sku || cleanSku,
+        barcode: invItem.barcode || cleanSku,
+        scannedCode: cleanSku,
+        batchId: orderSummary.orderNum,
+        scanMode: 'static_sku_count',
+        stockAction: 'decrement_stock',
+        barcodeFormat: 'ORDER_VERIFY',
+        previousStock: prevStock,
+        remainingStock: invItem.quantity,
+        scanMethod: 'scanner_gun',
+        scannedAt: new Date()
+      }).catch(() => {});
+    }
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: {
+      stage: 'verified',
+      matched: true,
+      scannedSku: cleanSku,
+      matchedItem,
+      order: orderSummary,
+      inventoryItem: updatedInventoryItem,
+      message: `✓ Verified! SKU "${cleanSku}" matches ${matchedItem.articleName} for Order ${orderSummary.orderNum}.`
+    }
+  });
+});

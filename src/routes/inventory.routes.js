@@ -18,6 +18,8 @@ router.get('/scan-logs/stats', inventoryController.getScanStats);
 router.get('/sales-stats', inventoryController.getPrintedSalesStats);
 router.get('/sales-forecast', inventoryController.getPrintedSalesForecast);
 router.get('/sku-suggestions', inventoryController.getOrderSkuSuggestions);
+router.post('/sync-from-orders', inventoryController.syncProductsFromOrders);
+router.post('/verify-order-sku', inventoryController.verifyOrderBySku);
 router.get('/scan-count/logs', inventoryController.getStaticSkuScanLogs);
 router.post('/scan-count', inventoryController.scanStaticSkuCount);
 router.post('/:id/scan-count/undo', inventoryController.undoLastStaticSkuScan);
