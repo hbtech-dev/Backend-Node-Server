@@ -110,6 +110,7 @@ const inventoryItemSchema = new mongoose.Schema(
         size: { type: Number, default: 20 },
         width: { type: Number, default: 20 },
         height: { type: Number, default: 20 },
+        codeType: { type: String, enum: ['qr', 'barcode'], default: 'qr' },
         hasWhiteBg: { type: Boolean, default: false },
         includeLabelNumber: { type: Boolean, default: false }
       }

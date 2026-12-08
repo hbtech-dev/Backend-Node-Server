@@ -287,6 +287,7 @@ exports.createInventoryItem = catchAsync(async (req, res, next) => {
         size: labelTemplate.placement?.size ?? labelTemplate.placement?.width ?? 20,
         width: labelTemplate.placement?.width ?? labelTemplate.placement?.size ?? 20,
         height: labelTemplate.placement?.height ?? labelTemplate.placement?.size ?? 20,
+        codeType: labelTemplate.placement?.codeType === 'barcode' ? 'barcode' : 'qr',
         hasWhiteBg: Boolean(labelTemplate.placement?.hasWhiteBg),
         includeLabelNumber: Boolean(labelTemplate.placement?.includeLabelNumber)
       }
@@ -381,6 +382,9 @@ exports.updateInventoryItem = catchAsync(async (req, res, next) => {
         size: labelTemplate.placement?.size ?? labelTemplate.placement?.width ?? item.labelTemplate?.placement?.size ?? 20,
         width: labelTemplate.placement?.width ?? labelTemplate.placement?.size ?? item.labelTemplate?.placement?.width ?? 20,
         height: labelTemplate.placement?.height ?? labelTemplate.placement?.size ?? item.labelTemplate?.placement?.height ?? 20,
+        codeType: labelTemplate.placement?.codeType !== undefined
+          ? (labelTemplate.placement.codeType === 'barcode' ? 'barcode' : 'qr')
+          : (item.labelTemplate?.placement?.codeType || 'qr'),
         hasWhiteBg: labelTemplate.placement?.hasWhiteBg !== undefined ? Boolean(labelTemplate.placement?.hasWhiteBg) : Boolean(item.labelTemplate?.placement?.hasWhiteBg),
         includeLabelNumber: labelTemplate.placement?.includeLabelNumber !== undefined ? Boolean(labelTemplate.placement?.includeLabelNumber) : Boolean(item.labelTemplate?.placement?.includeLabelNumber)
       }
