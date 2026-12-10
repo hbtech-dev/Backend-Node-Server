@@ -359,18 +359,40 @@ async function getPacketStatus(packetId, user) {
       const textMatch = resText.match(/<codeText>([^<]+)<\/codeText>/);
       const statusTextMatch = resText.match(/<statusText>([\s\S]*?)<\/statusText>/);
       const carrierMatch = resText.match(/<carrierName>([^<]+)<\/carrierName>/);
+      const extTrackingMatch = resText.match(/<externalTrackingCode>([^<]+)<\/externalTrackingCode>/);
+      const dateTimeMatch = resText.match(/<dateTime>([^<]+)<\/dateTime>/);
+      const isReturningMatch = resText.match(/<isReturning>([^<]*)<\/isReturning>/);
 
       const statusCode = codeMatch ? codeMatch[1] : '';
-      const codeText = textMatch ? textMatch[1] : '';
-      const statusText = statusTextMatch ? statusTextMatch[1].replace(/<[^>]+>/g, ' ').trim() : '';
+      const codeText = textMatch ? textMatch[1].trim() : '';
+      const rawStatusText = statusTextMatch ? statusTextMatch[1] : '';
+      // Decode XML entities first so escaped HTML links (<br>, <a>...</a>) can be stripped cleanly
+      const decodedStatusText = rawStatusText
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'");
+      const statusText = decodedStatusText
+        .replace(/<br\s*\/?>\s*Display tracking:[\s\S]*$/i, '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const externalTrackingCode = extTrackingMatch ? extTrackingMatch[1].trim() : '';
+      const dateTime = dateTimeMatch ? dateTimeMatch[1].trim() : '';
+      const rawReturning = isReturningMatch ? isReturningMatch[1].trim().toLowerCase() : '';
+      const isReturning = rawReturning === '1' || rawReturning === 'true';
 
       // statusCode map:
       // '1': 'received data' (created label, awaiting physical package handover)
       // '2': 'arrived' (arrived at Packeta depot)
+      // '3': 'prepared for departure'
       // '4': 'departed' / in transit
       // '5': 'ready for pickup'
-      // '6': 'handed to carrier'
+      // '6': 'handed to carrier' (handed over to external local carrier, e.g., Omniva/DPD/Correos)
       // '7': 'delivered'
+      // '9': 'return posted' (returning to sender)
       // '10': 'returned'
       // '11': 'cancelled'
       const isDispatched = ['2', '3', '4', '5', '6', '7'].includes(statusCode);
@@ -383,7 +405,10 @@ async function getPacketStatus(packetId, user) {
         statusText,
         isDispatched,
         isCancelled,
-        carrierName: carrierMatch ? carrierMatch[1] : ''
+        isReturning,
+        dateTime,
+        externalTrackingCode,
+        carrierName: carrierMatch ? carrierMatch[1].trim() : ''
       };
     }
   } catch (err) {

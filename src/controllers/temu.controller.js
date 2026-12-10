@@ -2461,6 +2461,8 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
   let statusDetail = order.carrierStatusText || '';
   let statusCode = order.carrierStatusCode || '';
   let location = '';
+  let externalTracking = '';
+  let externalCarrier = '';
   let lastUpdated = order.dispatchedAt || order.shippedAt || order.updatedAt || null;
   let source = 'database';
 
@@ -2473,21 +2475,32 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
         source = 'packeta_api';
         statusCode = pStatus.statusCode;
         statusDetail = pStatus.statusText || pStatus.codeText || '';
+        externalTracking = pStatus.externalTrackingCode || '';
+        externalCarrier = pStatus.carrierName || '';
+        if (pStatus.dateTime) {
+          lastUpdated = pStatus.dateTime;
+        }
+        // Official Packeta statusCode mapping (code 6 = handed to external local carrier, NOT Out for Delivery)
         const codeMap = {
           '1': 'Shipped',
           '2': 'In Transit',
-          '3': 'Ready for Dispatch',
+          '3': 'In Transit',
           '4': 'In Transit',
           '5': 'Ready for Pickup',
-          '6': 'Out for Delivery',
+          '6': 'Handed to Carrier',
           '7': 'Delivered',
+          '9': 'Returning to Sender',
           '10': 'Returned',
           '11': 'Cancelled'
         };
-        deliveryStatus = codeMap[pStatus.statusCode] || pStatus.codeText || 'In Transit';
+        if (pStatus.isReturning && !['7', '10', '11'].includes(pStatus.statusCode)) {
+          deliveryStatus = 'Returning to Sender';
+        } else {
+          deliveryStatus = codeMap[pStatus.statusCode] || pStatus.codeText || 'In Transit';
+        }
 
         order.carrierStatusCode = pStatus.statusCode;
-        order.carrierStatus = pStatus.codeText || deliveryStatus;
+        order.carrierStatus = deliveryStatus;
         order.carrierStatusText = statusDetail;
         order.carrierStatusCheckedAt = new Date();
         if (pStatus.isDispatched && !order.isDispatched) {
@@ -2547,15 +2560,23 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
   // 3. Clean DB fallback if carrier API didn't return an active event
   // Only trust stored carrierStatus as Delivered/In Transit if backed by a real carrierStatusCode or carrierStatusText
   if (!deliveryStatus) {
-    const rawCs = String(order.carrierStatus || '').toLowerCase();
+    const rawCs = String(order.carrierStatus || '').trim().toLowerCase();
     const hasVerifiedCarrierData = Boolean(order.carrierStatusCode || order.carrierStatusText);
-    if ((hasVerifiedCarrierData && rawCs.includes('deliver')) || order.carrierStatusCode === '7') {
+    if ((hasVerifiedCarrierData && rawCs === 'delivered') || order.carrierStatusCode === '7') {
       deliveryStatus = 'Delivered';
     } else if (rawCs.includes('cancel') || order.carrierStatusCode === '11') {
       deliveryStatus = 'Cancelled';
+    } else if (order.carrierStatusCode === '9' || rawCs.includes('returning')) {
+      deliveryStatus = 'Returning to Sender';
     } else if (rawCs.includes('return') || order.carrierStatusCode === '10') {
       deliveryStatus = 'Returned';
-    } else if ((hasVerifiedCarrierData && (rawCs.includes('transit') || rawCs.includes('dispatch'))) || order.carrierStatusCode === '4') {
+    } else if (order.carrierStatusCode === '6' || rawCs.includes('handed')) {
+      deliveryStatus = 'Handed to Carrier';
+    } else if (order.carrierStatusCode === '5' || rawCs.includes('pickup')) {
+      deliveryStatus = 'Ready for Pickup';
+    } else if (rawCs.includes('exception') || rawCs.includes('fail')) {
+      deliveryStatus = 'Delivery Exception';
+    } else if ((hasVerifiedCarrierData && (rawCs.includes('transit') || rawCs.includes('dispatch'))) || ['2', '3', '4'].includes(String(order.carrierStatusCode))) {
       deliveryStatus = 'In Transit';
     } else if (tracking) {
       deliveryStatus = 'Shipped';
@@ -2569,11 +2590,16 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
     data: {
       orderNum: order.orderNum || rawParam,
       tracking,
+      externalTracking,
+      externalCarrier,
       deliveryStatus,
       statusCode,
       statusDetail,
       location,
       lastUpdated,
+      orderDate: order.orderDate || null,
+      createdAt: order.createdAt || null,
+      shippedAt: order.shippedAt || order.trackingUploadedAt || null,
       isEbay,
       source
     }
