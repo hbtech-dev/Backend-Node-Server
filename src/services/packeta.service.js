@@ -3,45 +3,46 @@ const AppError = require('../utils/appError');
 
 const DEFAULT_CARRIERS_BY_COUNTRY = {
   // Primary options requested by user from Packeta Home Delivery table
-  BG: { id: 4015, name: "BG Speedy HD", code: "speedy", phonePrefix: "+359", temuCourier: "Speedy" },
-  GR: { id: 27954, name: "Elta HD", code: "elta", phonePrefix: "+30", temuCourier: "ELTA" },
-  HR: { id: 4634, name: "HR Post HD", code: "hrpost", phonePrefix: "+385", temuCourier: "Hrvatska Pošta (HR Post)" },
-  PL: { id: 1406, name: "DPD HD", code: "dpd", phonePrefix: "+48", temuCourier: "DPD" },
-  SI: { id: 19515, name: "SI Post HD", code: "sipost", phonePrefix: "+386", temuCourier: "Pošta Slovenije (SI Post)" },
-  CZ: { id: 106, name: "Packeta HD", code: "packeta_cz", phonePrefix: "+420", temuCourier: "Packeta / Zásilkovna" },
+  // Note: Packeta is ALWAYS the parent courier on Temu for Z... tracking numbers so Temu pulls live Packeta delivery status
+  BG: { id: 4015, name: "BG Speedy HD", code: "speedy", phonePrefix: "+359", temuCourier: "Packeta" },
+  GR: { id: 27954, name: "Elta HD", code: "elta", phonePrefix: "+30", temuCourier: "Packeta" },
+  HR: { id: 4634, name: "HR Post HD", code: "hrpost", phonePrefix: "+385", temuCourier: "Packeta" },
+  PL: { id: 1406, name: "DPD HD", code: "dpd", phonePrefix: "+48", temuCourier: "Packeta" },
+  SI: { id: 19515, name: "SI Post HD", code: "sipost", phonePrefix: "+386", temuCourier: "Packeta" },
+  CZ: { id: 106, name: "Packeta HD", code: "packeta_cz", phonePrefix: "+420", temuCourier: "Packeta" },
   SK: { id: 131, name: "Packeta HD", code: "packeta_sk", phonePrefix: "+421", temuCourier: "Packeta" },
-  RO: { id: 762, name: "Fan Courier HD", code: "fancourier", phonePrefix: "+40", temuCourier: "Fan Courier" },
-  HU: { id: 3828, name: "Express One HD", code: "expressone", phonePrefix: "+36", temuCourier: "Express One" },
-  LV: { id: 5063, name: "Omniva HD", code: "omniva_lv", phonePrefix: "+371", temuCourier: "Omniva" },
-  EE: { id: 5060, name: "Omniva HD", code: "omniva_ee", phonePrefix: "+372", temuCourier: "Omniva" },
-  PT: { id: 4655, name: "PT MRW HD", code: "mrw_pt", phonePrefix: "+351", temuCourier: "MRW" },
-  CH: { id: 29738, name: "CH Post HD", code: "chpost", phonePrefix: "+41", temuCourier: "Swiss Post (Die Post)" },
-  DK: { id: 4993, name: "DK Post HD", code: "postnord", phonePrefix: "+45", temuCourier: "PostNord" },
+  RO: { id: 762, name: "Fan Courier HD", code: "fancourier", phonePrefix: "+40", temuCourier: "Packeta" },
+  HU: { id: 3828, name: "Express One HD", code: "expressone", phonePrefix: "+36", temuCourier: "Packeta" },
+  LV: { id: 5063, name: "LV Omniva HD", code: "omniva_lv", phonePrefix: "+371", temuCourier: "Packeta" },
+  EE: { id: 5060, name: "EE Omniva HD", code: "omniva_ee", phonePrefix: "+372", temuCourier: "Packeta" },
+  PT: { id: 4655, name: "PT MRW HD", code: "mrw_pt", phonePrefix: "+351", temuCourier: "Packeta" },
+  CH: { id: 29738, name: "CH Post HD", code: "chpost", phonePrefix: "+41", temuCourier: "Packeta" },
+  DK: { id: 4993, name: "DK Post HD", code: "postnord", phonePrefix: "+45", temuCourier: "Packeta" },
   // Additional European Home Delivery options
-  LT: { id: 5065, name: "LT Omniva HD", code: "omniva_lt", phonePrefix: "+370", temuCourier: "Omniva" },
-  AT: { id: 6830, name: "AT DPD HD", code: "dpd_at", phonePrefix: "+43", temuCourier: "DPD" },
+  LT: { id: 5065, name: "LT Omniva HD", code: "omniva_lt", phonePrefix: "+370", temuCourier: "Packeta" },
+  AT: { id: 6830, name: "AT DPD HD", code: "dpd_at", phonePrefix: "+43", temuCourier: "Packeta" },
   DE: { id: 13613, name: "DE Home Delivery HD", code: "packeta_de", phonePrefix: "+49", temuCourier: "Packeta" },
-  IT: { id: 9103, name: "IT Bartolini Home", code: "bartolini", phonePrefix: "+39", temuCourier: "BRT (Bartolini)" },
-  ES: { id: 4638, name: "ES Correos HD", code: "correos", phonePrefix: "+34", temuCourier: "Correos" },
-  FR: { id: 4309, name: "FR Colissimo HD", code: "colissimo", phonePrefix: "+33", temuCourier: "Colissimo" },
-  NL: { id: 8000, name: "NL DHL HD", code: "dhl_nl", phonePrefix: "+31", temuCourier: "DHL" },
-  BE: { id: 7909, name: "BE Belgická pošta HD", code: "bpost", phonePrefix: "+32", temuCourier: "bpost" },
-  SE: { id: 4827, name: "SE Post Nord HD", code: "postnord_se", phonePrefix: "+46", temuCourier: "PostNord" },
-  FI: { id: 4830, name: "FI Post Nord HD", code: "postnord_fi", phonePrefix: "+358", temuCourier: "PostNord" },
-  IE: { id: 24810, name: "IE FedEx HD Connect Plus", code: "fedex_ie", phonePrefix: "+353", temuCourier: "FedEx" },
-  LU: { id: 8125, name: "LU Lucemburská pošta HD", code: "post_lu", phonePrefix: "+352", temuCourier: "POST Luxembourg" },
-  GB: { id: 4856, name: "GB Royal Mail 24 HD", code: "royalmail_gb", phonePrefix: "+44", temuCourier: "Royal Mail" }
+  IT: { id: 9103, name: "IT Bartolini Home", code: "bartolini", phonePrefix: "+39", temuCourier: "Packeta" },
+  ES: { id: 4638, name: "ES Correos HD", code: "correos", phonePrefix: "+34", temuCourier: "Packeta" },
+  FR: { id: 4309, name: "FR Colissimo HD", code: "colissimo", phonePrefix: "+33", temuCourier: "Packeta" },
+  NL: { id: 8000, name: "NL DHL HD", code: "dhl_nl", phonePrefix: "+31", temuCourier: "Packeta" },
+  BE: { id: 7909, name: "BE Belgická pošta HD", code: "bpost", phonePrefix: "+32", temuCourier: "Packeta" },
+  SE: { id: 4827, name: "SE Post Nord HD", code: "postnord_se", phonePrefix: "+46", temuCourier: "Packeta" },
+  FI: { id: 4830, name: "FI Post Nord HD", code: "postnord_fi", phonePrefix: "+358", temuCourier: "Packeta" },
+  IE: { id: 24810, name: "IE FedEx HD Connect Plus", code: "fedex_ie", phonePrefix: "+353", temuCourier: "Packeta" },
+  LU: { id: 8125, name: "LU Lucemburská pošta HD", code: "post_lu", phonePrefix: "+352", temuCourier: "Packeta" },
+  GB: { id: 4856, name: "GB Royal Mail 24 HD", code: "royalmail_gb", phonePrefix: "+44", temuCourier: "Packeta" }
 };
 
 const ALTERNATIVE_CARRIERS = {
-  BG: [{ id: 4015, name: "BG Speedy HD", temuCourier: "Speedy" }, { id: 19469, name: "BG Econt HD", temuCourier: "Econt" }],
-  GR: [{ id: 27954, name: "Elta HD", temuCourier: "ELTA" }, { id: 17465, name: "GR Speedex and ACS HD", temuCourier: "ACS" }],
-  HR: [{ id: 4634, name: "HR Post HD", temuCourier: "Hrvatska Pošta (HR Post)" }, { id: 10618, name: "HR Overseas HD", temuCourier: "Overseas Express" }],
-  PL: [{ id: 1406, name: "DPD HD", temuCourier: "DPD" }, { id: 3603, name: "PL InPost HD", temuCourier: "InPost" }],
-  SI: [{ id: 19515, name: "SI Post HD", temuCourier: "Pošta Slovenije (SI Post)" }, { id: 25004, name: "Express One HD", temuCourier: "Express One" }],
-  RO: [{ id: 762, name: "Fan Courier HD", temuCourier: "Fan Courier" }, { id: 7397, name: "RO Sameday HD", temuCourier: "Sameday" }],
-  HU: [{ id: 3828, name: "Express One HD", temuCourier: "Express One" }, { id: 763, name: "HU Magyar Post HD", temuCourier: "Magyar Post" }],
-  CH: [{ id: 29738, name: "CH Post HD", temuCourier: "Swiss Post (Die Post)" }]
+  BG: [{ id: 4015, name: "BG Speedy HD", temuCourier: "Packeta" }, { id: 19469, name: "BG Econt HD", temuCourier: "Packeta" }],
+  GR: [{ id: 27954, name: "Elta HD", temuCourier: "Packeta" }, { id: 17465, name: "GR Speedex and ACS HD", temuCourier: "Packeta" }],
+  HR: [{ id: 4634, name: "HR Post HD", temuCourier: "Packeta" }, { id: 10618, name: "HR Overseas HD", temuCourier: "Packeta" }],
+  PL: [{ id: 1406, name: "DPD HD", temuCourier: "Packeta" }, { id: 3603, name: "PL InPost HD", temuCourier: "Packeta" }],
+  SI: [{ id: 19515, name: "SI Post HD", temuCourier: "Packeta" }, { id: 25004, name: "Express One HD", temuCourier: "Packeta" }],
+  RO: [{ id: 762, name: "Fan Courier HD", temuCourier: "Packeta" }, { id: 7397, name: "RO Sameday HD", temuCourier: "Packeta" }],
+  HU: [{ id: 3828, name: "Express One HD", temuCourier: "Packeta" }, { id: 763, name: "HU Magyar Post HD", temuCourier: "Packeta" }],
+  CH: [{ id: 29738, name: "CH Post HD", temuCourier: "Packeta" }]
 };
 
 function postXml(xml) {

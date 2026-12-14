@@ -1990,19 +1990,25 @@ exports.uploadOrderTrackingManually = catchAsync(async (req, res, next) => {
     return next(new AppError(`Order ${orderNum} does not have a tracking number yet.`, 400));
   }
 
-  await temuSyncService.uploadTrackingToTemu(user, order);
+  const uploadResult = await temuSyncService.uploadTrackingToTemu(user, order);
   const refreshed = await TemuOrder.findById(order._id);
+  const succeeded = Boolean(uploadResult?.success || refreshed.trackingUploadedToTemu);
+  const courierUsed = uploadResult?.carrierName || refreshed.temuCourierName || 'Packeta';
 
   res.status(200).json({
     status: "success",
-    message: refreshed.trackingUploadedToTemu
-      ? `Tracking ${refreshed.tracking} successfully submitted to Temu!`
-      : `Attempted tracking upload for ${refreshed.tracking}. Check status or Temu response.`,
+    message: succeeded
+      ? (uploadResult?.action === 'updated'
+          ? `Courier updated to ${courierUsed} (${refreshed.tracking}) on Temu!`
+          : `Tracking ${refreshed.tracking} (${courierUsed}) successfully submitted to Temu!`)
+      : `Temu did not accept automatic update for ${refreshed.tracking} (${courierUsed}). If already shipped on Temu, edit Courier to "${courierUsed}" in Temu Seller Center.`,
     data: {
       orderNum: refreshed.orderNum,
       temuOrderId: refreshed.temuOrderId,
       tracking: refreshed.tracking,
-      trackingUploadedToTemu: refreshed.trackingUploadedToTemu,
+      temuCourierName: courierUsed,
+      action: uploadResult?.action || (succeeded ? 'confirmed' : 'failed'),
+      trackingUploadedToTemu: succeeded,
       trackingUploadedAt: refreshed.trackingUploadedAt
     }
   });
@@ -2333,33 +2339,61 @@ exports.syncActivityCarriers = catchAsync(async (req, res) => {
   const user = req.user;
   const userId = user._id || user.id;
 
-  // 1. Reconcile Packeta orders
+  // 1. Reconcile Packeta orders (both awaiting handover AND in-transit orders not yet Delivered/Returned/Cancelled)
   const packetaService = require('../services/packeta.service');
+  const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
   const packetaOrders = await TemuOrder.find({
     user: userId,
     tracking: { $regex: '^Z', $options: 'i' },
-    isDispatched: { $ne: true }
-  });
+    $or: [
+      { isDispatched: { $ne: true } },
+      {
+        createdAt: { $gte: sixtyDaysAgo },
+        carrierStatusCode: { $nin: ['7', '10', '11'] }
+      }
+    ]
+  }).sort({ updatedAt: -1 }).limit(120);
 
   let packetaDispatched = 0;
+  let packetaDelivered = 0;
   let packetaWaiting = 0;
+  const packetaCodeMap = {
+    '1': 'Shipped',
+    '2': 'In Transit',
+    '3': 'In Transit',
+    '4': 'In Transit',
+    '5': 'Ready for Pickup',
+    '6': 'Handed to Carrier',
+    '7': 'Delivered',
+    '9': 'Returning to Sender',
+    '10': 'Returned',
+    '11': 'Cancelled'
+  };
 
   for (const ord of packetaOrders) {
     const pStatus = await packetaService.getPacketStatus(ord.tracking, user);
     if (pStatus && pStatus.success) {
+      const normalizedStatus = (pStatus.isReturning && !['7', '10', '11'].includes(pStatus.statusCode))
+        ? 'Returning to Sender'
+        : (packetaCodeMap[pStatus.statusCode] || pStatus.codeText || 'In Transit');
       const updateData = {
         carrierStatusCode: pStatus.statusCode,
-        carrierStatus: pStatus.codeText,
+        carrierStatus: normalizedStatus,
         carrierStatusText: pStatus.statusText,
-        carrierStatusCheckedAt: new Date()
+        carrierStatusCheckedAt: new Date(),
+        temuCourierName: 'Packeta'
       };
-      if (pStatus.isDispatched) {
+      if (pStatus.statusCode === '7') {
         updateData.isDispatched = true;
-        updateData.dispatchedAt = new Date();
+        if (!ord.dispatchedAt) updateData.dispatchedAt = pStatus.dateTime ? new Date(pStatus.dateTime) : new Date();
+        packetaDelivered++;
+      } else if (pStatus.isDispatched) {
+        updateData.isDispatched = true;
+        if (!ord.dispatchedAt) updateData.dispatchedAt = pStatus.dateTime ? new Date(pStatus.dateTime) : new Date();
         packetaDispatched++;
       } else if (pStatus.statusCode === '11') {
         updateData.isDispatched = true;
-        updateData.carrierStatus = 'cancelled';
+        updateData.carrierStatus = 'Cancelled';
       } else {
         packetaWaiting++;
       }
@@ -2396,6 +2430,7 @@ exports.syncActivityCarriers = catchAsync(async (req, res) => {
     message: 'Carrier status synchronized successfully',
     data: {
       packetaDispatched,
+      packetaDelivered,
       packetaWaiting,
       historicalDispatched: oldDhlResult.modifiedCount
     }

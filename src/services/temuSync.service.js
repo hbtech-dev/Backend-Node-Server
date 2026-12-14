@@ -1163,8 +1163,40 @@ const fetchTemuLogisticsCarriers = async (appKey, appSecret, accessToken) => {
   return cachedTemuCarriers || [];
 };
 
+const ISO_TO_TEMU_REGION_ID = Object.entries(TEMU_SITE_ID_TO_COUNTRY).reduce((acc, [id, iso]) => {
+  if (!acc[iso]) acc[iso] = Number(id);
+  return acc;
+}, {});
+
+const resolvePacketaCarrierIds = async (appKey, appSecret, accessToken, countryCode) => {
+  const ids = [998264724]; // Official EU Packeta carrier ID on Temu
+  try {
+    const candidates = [];
+    const globalList = await fetchTemuLogisticsCarriers(appKey, appSecret, accessToken);
+    if (Array.isArray(globalList)) candidates.push(...globalList);
+
+    const regionId = ISO_TO_TEMU_REGION_ID[String(countryCode || '').toUpperCase()];
+    if (regionId) {
+      const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId });
+      const regList = regRes?.logisticCompanyList || regRes?.logisticsCompanyList || regRes?.companyList || regRes?.carrierList || regRes?.carrierDTOList || (Array.isArray(regRes) ? regRes : []);
+      if (Array.isArray(regList)) candidates.push(...regList);
+    }
+
+    for (const c of candidates) {
+      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.name || '').toLowerCase();
+      if (name.includes('packeta') || name.includes('zasilkovna') || name.includes('zásilkovna')) {
+        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.id || 0);
+        if (cid > 0 && !ids.includes(cid)) {
+          ids.push(cid);
+        }
+      }
+    }
+  } catch (_) {}
+  return ids;
+};
+
 const uploadTrackingToTemu = async (user, order) => {
-  if (!user || !order || !order.tracking) return false;
+  if (!user || !order || !order.tracking) return { success: false, action: 'skipped', reason: 'Missing order or tracking number' };
 
   // Build all candidate integration(s) to try
   let integrations = [];
@@ -1176,7 +1208,7 @@ const uploadTrackingToTemu = async (user, order) => {
 
   if (integrations.length === 0) {
     console.warn('⚠️ Cannot upload Temu tracking: No connected Temu integration found.');
-    return false;
+    return { success: false, action: 'failed', reason: 'No connected Temu integration found' };
   }
 
   // Country and courier mapping for Temu
@@ -1189,7 +1221,8 @@ const uploadTrackingToTemu = async (user, order) => {
   );
   const isDHL = !isPacketa && !isFedEx;
 
-  // Clean Temu Courier Name: Packeta orders are strictly "Packeta", DHL orders are strictly "DHL", FedEx is "FedEx"
+  // Clean Temu Courier Name: Packeta orders are strictly "Packeta" (even when local HD is Omniva/Speedy/DPD),
+  // DHL orders are strictly "DHL", FedEx is "FedEx"
   const temuCourier = isFedEx ? "FedEx" : (isPacketa ? "Packeta" : "DHL");
 
   // Ensure temuCourierName is updated and persisted in DB
@@ -1203,7 +1236,7 @@ const uploadTrackingToTemu = async (user, order) => {
   // Official Temu Carrier IDs:
   // DHL: strictly 141252268 (never change for DHL!)
   // FedEx: strictly 699272611
-  // Packeta: official Temu carrier ID across all EU is 998264724!
+  // Packeta: official Temu carrier ID across EU is 998264724 (with regional Packeta lookup fallback)
   let currentCarrierId = 141252268;
   let currentCarrierName = temuCourier;
 
@@ -1221,21 +1254,24 @@ const uploadTrackingToTemu = async (user, order) => {
   // Candidate order SNs
   const parentOrderSn = order.orderNum || order.temuOrderId;
   const cleanParentSn = parentOrderSn ? parentOrderSn.replace(/^PO-/i, '') : '';
+  const fullParentSn = parentOrderSn.startsWith('PO-') ? parentOrderSn : `PO-${cleanParentSn}`;
   const childOrderSn = order.temuOrderId || cleanParentSn;
 
   const defaultWarehouseId = 'WH-05108668825741232';
   let uploadedSuccessfully = false;
+  let uploadAction = 'failed';
+  let usedCarrierId = currentCarrierId;
 
   for (const integration of integrations) {
     const { appKey, appSecret, accessToken, shopName } = integration;
 
     // 1. Try to fetch official order items from Temu detail API
-    let orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn });
+    let orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn: fullParentSn });
     if (!orderDetail) {
       orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn: cleanParentSn });
     }
     if (!orderDetail) {
-      orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.shippinginfo.v2.get', { parentOrderSn });
+      orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.shippinginfo.v2.get', { parentOrderSn: fullParentSn });
     }
     if (!orderDetail) {
       orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.shippinginfo.v2.get', { parentOrderSn: cleanParentSn });
@@ -1256,7 +1292,7 @@ const uploadTrackingToTemu = async (user, order) => {
     let orderSendInfoList = [];
     if (orderDetail && Array.isArray(orderDetail.orderList) && orderDetail.orderList.length > 0) {
       orderSendInfoList = orderDetail.orderList.map(item => ({
-        parentOrderSn: parentOrderSn.startsWith('PO-') ? parentOrderSn : `PO-${parentOrderSn}`,
+        parentOrderSn: fullParentSn,
         orderSn: item.orderSn || item.order_sn || childOrderSn,
         goodsId: Number(item.goodsId || item.goods_id || 0),
         skuId: Number(item.skuId || item.sku_id || 0),
@@ -1266,7 +1302,7 @@ const uploadTrackingToTemu = async (user, order) => {
       // Build from stored order items
       const items = (order.items && order.items.length > 0) ? order.items : [{ sku: order.sku, quantity: order.quantity || 1 }];
       orderSendInfoList = items.map(item => ({
-        parentOrderSn: parentOrderSn.startsWith('PO-') ? parentOrderSn : `PO-${parentOrderSn}`,
+        parentOrderSn: fullParentSn,
         orderSn: childOrderSn,
         goodsId: Number(item.sku && !isNaN(item.sku) ? item.sku : 0),
         skuId: Number(item.sku && !isNaN(item.sku) ? item.sku : 0),
@@ -1274,45 +1310,119 @@ const uploadTrackingToTemu = async (user, order) => {
       }));
     }
 
-    // Send shipment confirmation V2
-    console.log(`📤 [Temu Tracking] Confirming shipment on store "${shopName || appKey}" for ${parentOrderSn} (Carrier: ${currentCarrierName}${currentCarrierId ? ` [ID: ${currentCarrierId}]` : ""}, Tracking: ${order.tracking})...`);
+    // Build candidate carrier IDs (for Packeta, include regional Packeta carrier IDs if Temu exposes another for EE/etc.)
+    const candidateCarrierIds = isPacketa
+      ? await resolvePacketaCarrierIds(appKey, appSecret, accessToken, countryCode)
+      : [currentCarrierId];
 
-    const sendItem = {
-      trackingNumber: order.tracking.trim(),
-      selfShippingWarehouseId: warehouseId,
-      orderSendInfoList
-    };
-    if (currentCarrierId) {
-      sendItem.carrierId = currentCarrierId;
-    }
-    if (currentCarrierName) {
-      sendItem.carrierName = currentCarrierName;
-    }
+    let result = null;
 
-    const confirmParams = {
-      sendType: 0,
-      sendRequestList: JSON.stringify([sendItem])
-    };
+    // 2. Try Shipment Confirmation V2 for each candidate carrier ID
+    for (const cid of candidateCarrierIds) {
+      usedCarrierId = cid;
+      console.log(`📤 [Temu Tracking] Confirming shipment on store "${shopName || appKey}" for ${fullParentSn} (Country: ${countryCode}, Carrier: ${currentCarrierName} [ID: ${cid}], Tracking: ${order.tracking})...`);
 
-    let result = await callTemuRouterRaw(appKey, appSecret, accessToken, "bg.logistics.shipment.v2.confirm", confirmParams);
-
-    // If needed, try with clean parentOrderSn without PO-
-    if (!result) {
-      const cleanList = orderSendInfoList.map(i => ({
-        ...i,
-        parentOrderSn: i.parentOrderSn.replace(/^PO-/i, "")
-      }));
-      const cleanSendItem = {
-        ...sendItem,
-        orderSendInfoList: cleanList
+      const sendItem = {
+        trackingNumber: order.tracking.trim(),
+        selfShippingWarehouseId: warehouseId,
+        orderSendInfoList,
+        carrierId: cid,
+        carrierName: currentCarrierName
       };
+
       result = await callTemuRouterRaw(appKey, appSecret, accessToken, "bg.logistics.shipment.v2.confirm", {
         sendType: 0,
-        sendRequestList: JSON.stringify([cleanSendItem])
+        sendRequestList: JSON.stringify([sendItem])
       });
+
+      if (!result) {
+        const cleanList = orderSendInfoList.map(i => ({
+          ...i,
+          parentOrderSn: i.parentOrderSn.replace(/^PO-/i, "")
+        }));
+        result = await callTemuRouterRaw(appKey, appSecret, accessToken, "bg.logistics.shipment.v2.confirm", {
+          sendType: 0,
+          sendRequestList: JSON.stringify([{ ...sendItem, orderSendInfoList: cleanList }])
+        });
+      }
+
+      if (result !== null && result !== false) {
+        uploadAction = 'confirmed';
+        break;
+      }
     }
 
-    // Fallback: try standard logistics endpoints if needed
+    // 3. If confirmation failed because the order is ALREADY shipped on Temu (e.g. previously marked as Omniva),
+    // fetch existing packageSn and update its carrier/tracking via bg.logistics.shipment.update!
+    if (!result) {
+      let existingPackageSn = '';
+      try {
+        const pkgFromDetail =
+          orderDetail?.packageSnInfoList?.[0]?.packageSn ||
+          orderDetail?.packageList?.[0]?.packageSn ||
+          orderDetail?.orderList?.[0]?.packageSn ||
+          '';
+        if (pkgFromDetail) {
+          existingPackageSn = String(pkgFromDetail);
+        } else {
+          for (const getEp of ['bg.logistics.shipment.v2.get', 'bg.logistics.shipment.result.get', 'bg.logistics.shipment.get']) {
+            const shipInfo = await callTemuRouterRaw(appKey, appSecret, accessToken, getEp, {
+              parentOrderSn: fullParentSn,
+              orderSn: orderSendInfoList[0]?.orderSn || childOrderSn
+            });
+            const foundPkg =
+              shipInfo?.shipmentInfoDTO?.[0]?.packageSn ||
+              shipInfo?.shipmentList?.[0]?.packageSn ||
+              shipInfo?.packageSnList?.[0] ||
+              shipInfo?.packageSn ||
+              '';
+            if (foundPkg) {
+              existingPackageSn = String(foundPkg);
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+
+      if (existingPackageSn) {
+        for (const cid of candidateCarrierIds) {
+          usedCarrierId = cid;
+          console.log(`🔄 [Temu Tracking] Order ${fullParentSn} already has package ${existingPackageSn} — updating carrier to ${currentCarrierName} [ID: ${cid}] with tracking ${order.tracking}...`);
+          const updateItem = {
+            packageSn: existingPackageSn,
+            trackingNumber: order.tracking.trim(),
+            carrierId: cid,
+            carrierName: currentCarrierName,
+            selfShippingWarehouseId: warehouseId,
+            orderSendInfoList
+          };
+          result = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.shipment.update', {
+            parentOrderSn: fullParentSn,
+            packageSn: existingPackageSn,
+            carrierId: cid,
+            carrierName: currentCarrierName,
+            trackingNumber: order.tracking.trim(),
+            sendRequestList: JSON.stringify([updateItem])
+          });
+          if (!result) {
+            result = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.shipment.shippingtype.update', {
+              parentOrderSn: fullParentSn,
+              packageSn: existingPackageSn,
+              carrierId: cid,
+              carrierName: currentCarrierName,
+              trackingNumber: order.tracking.trim()
+            });
+          }
+          if (result !== null && result !== false) {
+            uploadAction = 'updated';
+            console.log(`✅ [Temu Tracking] Updated existing Temu package ${existingPackageSn} to ${currentCarrierName} (${order.tracking}) for ${fullParentSn}`);
+            break;
+          }
+        }
+      }
+    }
+
+    // 4. Fallback: try standard logistics endpoints if needed
     if (!result) {
       const endpointsToTry = [
         "bg.logistics.shipment.create",
@@ -1323,8 +1433,8 @@ const uploadTrackingToTemu = async (user, order) => {
       for (const endpoint of endpointsToTry) {
         try {
           const fallbackParams = {
-            parentOrderSn: parentOrderSn,
-            parent_order_sn: parentOrderSn,
+            parentOrderSn: fullParentSn,
+            parent_order_sn: fullParentSn,
             orderSn: childOrderSn,
             order_sn: childOrderSn,
             trackingNumber: order.tracking.trim(),
@@ -1333,18 +1443,17 @@ const uploadTrackingToTemu = async (user, order) => {
             carrier_name: currentCarrierName,
             express_company_name: currentCarrierName,
             shippingMethod: currentCarrierName,
-            shipping_method: currentCarrierName
+            shipping_method: currentCarrierName,
+            carrierId: usedCarrierId,
+            expressCompanyId: usedCarrierId,
+            shippingCompanyId: usedCarrierId,
+            express_company_id: usedCarrierId,
+            shipping_company_id: usedCarrierId
           };
-          if (currentCarrierId) {
-            fallbackParams.carrierId = currentCarrierId;
-            fallbackParams.expressCompanyId = currentCarrierId;
-            fallbackParams.shippingCompanyId = currentCarrierId;
-            fallbackParams.express_company_id = currentCarrierId;
-            fallbackParams.shipping_company_id = currentCarrierId;
-          }
           result = await callTemuRouterRaw(appKey, appSecret, accessToken, endpoint, fallbackParams);
           if (result !== null && result !== false) {
-            console.log(`✅ [Temu Tracking] Successfully submitted tracking ${order.tracking} to Temu via ${endpoint} for order ${parentOrderSn}`);
+            uploadAction = 'confirmed';
+            console.log(`✅ [Temu Tracking] Successfully submitted tracking ${order.tracking} to Temu via ${endpoint} for order ${fullParentSn}`);
             break;
           }
         } catch (_) {}
@@ -1352,7 +1461,7 @@ const uploadTrackingToTemu = async (user, order) => {
     }
 
     if (result !== null && result !== false) {
-      console.log(`✅ [Temu Tracking] Successfully submitted tracking ${order.tracking} to Temu for order ${parentOrderSn}`);
+      console.log(`✅ [Temu Tracking] Successfully ${uploadAction} tracking ${order.tracking} (${currentCarrierName}) on Temu for order ${fullParentSn}`);
       uploadedSuccessfully = true;
       break;
     }
@@ -1366,7 +1475,13 @@ const uploadTrackingToTemu = async (user, order) => {
       if (mongoose.connection.readyState === 1 && order._id) {
         await TemuOrder.updateOne(
           { _id: order._id },
-          { $set: { trackingUploadedToTemu: true, trackingUploadedAt: new Date() } }
+          {
+            $set: {
+              trackingUploadedToTemu: true,
+              trackingUploadedAt: new Date(),
+              temuCourierName: currentCarrierName
+            }
+          }
         );
       }
     } catch (_) { /* non-critical */ }
@@ -1375,25 +1490,32 @@ const uploadTrackingToTemu = async (user, order) => {
     try {
       const Notification = require('../models/notification.model');
       await Notification.create({
-        title: '📦 Tracking Sent to Temu',
-        message: `Tracking number ${order.tracking} successfully submitted to Temu for order ${order.orderNum}. Status marked as "Shipped" on Temu seller dashboard.`,
+        title: uploadAction === 'updated' ? '📦 Temu Courier Updated' : '📦 Tracking Sent to Temu',
+        message: `Tracking ${order.tracking} (${currentCarrierName}) successfully ${uploadAction === 'updated' ? 'updated' : 'submitted'} on Temu for order ${order.orderNum}.`,
         type: 'success',
         user: user._id
       });
     } catch (_) { /* non-critical */ }
   } else {
-    console.warn(`⚠️ [Temu Tracking] Failed to upload tracking ${order.tracking} for order ${order.orderNum} across all integrations and SNs.`);
+    console.warn(`⚠️ [Temu Tracking] Failed to upload tracking ${order.tracking} (${currentCarrierName}) for order ${order.orderNum} across all integrations and SNs.`);
     // Create a warning notification so the user is aware
     try {
       const Notification = require('../models/notification.model');
       await Notification.create({
         title: '⚠️ Temu Tracking Upload Warning',
-        message: `Could not automatically submit tracking ${order.tracking} for order ${order.orderNum} to Temu. Please manually upload the tracking number on the Temu Seller Center.`,
+        message: `Could not automatically submit tracking ${order.tracking} (${currentCarrierName}) for order ${order.orderNum} to Temu. Please verify/edit courier to "${currentCarrierName}" on Temu Seller Center.`,
         type: 'warning',
         user: user._id
       });
     } catch (_) { /* non-critical */ }
   }
+
+  return {
+    success: uploadedSuccessfully,
+    action: uploadAction,
+    carrierName: currentCarrierName,
+    carrierId: usedCarrierId
+  };
 };
 
 const activeReturnSyncUsers = new Set();
