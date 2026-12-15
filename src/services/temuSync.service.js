@@ -1352,11 +1352,21 @@ const uploadTrackingToTemu = async (user, order) => {
 
   // Country and courier mapping for Temu
   const countryCode = (order.country || "DE").toUpperCase();
-  const isFedEx = Boolean(order.shippingMethod && order.shippingMethod.toLowerCase().includes("fedex"));
-  const isPacketa = Boolean(
-    (order.shippingMethod && order.shippingMethod.toLowerCase().includes("packeta")) ||
-    Boolean(order.packetaPacketId) ||
-    (order.tracking && String(order.tracking).trim().toUpperCase().startsWith("Z"))
+  const cleanTrkUpper = String(order.tracking || "").trim().toUpperCase();
+  const methodLower = String(order.shippingMethod || "").toLowerCase();
+  const isFedEx = Boolean(methodLower.includes("fedex"));
+  const isExplicitDhl = Boolean(
+    /^(LG|CH|0034|JJD|CY|CL|CD|RR|RX)/i.test(cleanTrkUpper) ||
+    String(order.packetaCarrierId || "").toUpperCase() === "DHL" ||
+    methodLower.includes("dhl") ||
+    methodLower.includes("warenpost") ||
+    methodLower.includes("kleinpaket")
+  );
+  const hasRealPacketaId = /^\d{8,}$/.test(String(order.packetaPacketId || "").trim());
+  const isPacketa = !isFedEx && !isExplicitDhl && Boolean(
+    methodLower.includes("packeta") ||
+    hasRealPacketaId ||
+    /^Z\d{8,}$/.test(cleanTrkUpper)
   );
   const isDHL = !isPacketa && !isFedEx;
 

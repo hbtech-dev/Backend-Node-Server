@@ -211,13 +211,13 @@ const shipViaDhlFallback = async (user, order) => {
   });
 
   return {
-    packetId: dhlRes.dhlShipmentId || dhlRes.trackingNumber,
-    barcode: dhlRes.trackingNumber,
+    packetId: '',
+    barcode: '',
     trackingNumber: dhlRes.trackingNumber,
     carrierName: dhlRes.shippingMethod || 'DHL Warenpost',
     temuCourier: 'DHL',
     country: order.country,
-    trackingUrl: `https://www.dhl.com/en/express/tracking.html?AWB=${dhlRes.trackingNumber}`,
+    trackingUrl: `https://www.dhl.de/en/privatkunden/pakete-empfangen/verfolgen.html?piececode=${dhlRes.trackingNumber}`,
     dhlShipmentId: dhlRes.dhlShipmentId,
     dhlLabelUrl: dhlRes.dhlLabelUrl
   };
@@ -287,9 +287,9 @@ exports.createShipment = catchAsync(async (req, res, next) => {
   order.status = 'created_label';
   order.shippingMethod = isDhlFallback ? result.carrierName : `Packeta (${result.carrierName || 'Home Delivery'})`;
   order.tracking = result.trackingNumber;
-  order.packetaPacketId = result.packetId;
-  order.packetaBarcode = result.barcode;
-  order.packetaCarrierId = isDhlFallback ? 'DHL' : String(result.carrierId);
+  order.packetaPacketId = isDhlFallback ? '' : result.packetId;
+  order.packetaBarcode = isDhlFallback ? '' : result.barcode;
+  order.packetaCarrierId = isDhlFallback ? '' : String(result.carrierId);
   order.temuCourierName = isDhlFallback ? 'DHL' : "Packeta";
   if (result.dhlShipmentId) order.dhlShipmentId = result.dhlShipmentId;
   if (result.dhlLabelUrl) order.dhlLabelUrl = result.dhlLabelUrl;
@@ -412,9 +412,9 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
       order.status = 'created_label';
       order.shippingMethod = isDhlFallback ? result.carrierName : `Packeta (${result.carrierName || 'Home Delivery'})`;
       order.tracking = result.trackingNumber;
-      order.packetaPacketId = result.packetId;
-      order.packetaBarcode = result.barcode;
-      order.packetaCarrierId = isDhlFallback ? 'DHL' : String(result.carrierId);
+      order.packetaPacketId = isDhlFallback ? '' : result.packetId;
+      order.packetaBarcode = isDhlFallback ? '' : result.barcode;
+      order.packetaCarrierId = isDhlFallback ? '' : String(result.carrierId);
       order.temuCourierName = isDhlFallback ? 'DHL' : "Packeta";
       if (result.dhlShipmentId) order.dhlShipmentId = result.dhlShipmentId;
       if (result.dhlLabelUrl) order.dhlLabelUrl = result.dhlLabelUrl;
