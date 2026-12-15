@@ -105,6 +105,91 @@ const callTemuRouterAllRegions = async (appKey, appSecret, accessToken, type, pa
   return combinedOrders;
 };
 
+const parseTemuTimestamp = (val) => {
+  if (!val) return null;
+  const n = Number(val);
+  if (!isNaN(n) && n > 1000000000) {
+    const ms = n < 100000000000 ? n * 1000 : n;
+    const d = new Date(ms);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+};
+
+/**
+ * Fetch real tracking number, carrier name, and ship timestamp for a shipped Temu order.
+ * Temu's bg.order.list.v2.get does NOT return tracking numbers in parentOrderMap,
+ * so we query bg.logistics.shipment.v2.get / bg.logistics.shipment.result.get.
+ */
+const fetchTemuOrderShipmentInfo = async (appKey, appSecret, accessToken, parentOrderSn, childOrderSn = '') => {
+  if (!appKey || !appSecret || !accessToken || !parentOrderSn) return null;
+  const cleanSn = String(parentOrderSn).replace(/^PO-/i, '').trim();
+  const fullSn = parentOrderSn.startsWith('PO-') ? parentOrderSn : `PO-${cleanSn}`;
+  const cleanChild = childOrderSn ? String(childOrderSn).replace(/^PO-/i, '').trim() : cleanSn;
+
+  const extractFromPayload = (res) => {
+    if (!res || typeof res !== 'object') return null;
+    const listCandidates = [
+      res.shipmentInfoDTO,
+      res.shipmentInfoList,
+      res.shipmentList,
+      res.packageSnInfoList,
+      res.packageList,
+      res.orderShippingInfoList,
+      res.result?.shipmentInfoDTO,
+      res.result?.shipmentList,
+      Array.isArray(res) ? res : null
+    ].filter(Array.isArray);
+
+    const items = [];
+    for (const arr of listCandidates) {
+      for (const entry of arr) {
+        if (entry && typeof entry === 'object') items.push(entry);
+      }
+    }
+    items.push(res);
+
+    for (const it of items) {
+      const trk = String(
+        it.trackingNumber || it.tracking_number || it.trackingNo || it.tracking_no ||
+        it.waybillNo || it.waybill_no || it.expressNo || it.express_no ||
+        it.shipmentInfoDTO?.[0]?.trackingNumber || ''
+      ).trim();
+      if (trk) {
+        const carrier = String(
+          it.carrierName || it.carrier_name || it.logisticsServiceProviderName ||
+          it.companyName || it.shippingCompanyName || it.expressCompanyName || ''
+        ).trim();
+        const shipTime = parseTemuTimestamp(
+          it.shippingTime || it.shipTime || it.sendTime || it.createTime || it.gmtCreate || it.updateTime
+        );
+        const packageSn = String(it.packageSn || it.package_sn || '').trim();
+        return { trackingNumber: trk, carrierName: carrier, shippedAt: shipTime, packageSn };
+      }
+    }
+    return null;
+  };
+
+  const calls = [
+    ['bg.logistics.shipment.v2.get', { parentOrderSn: fullSn, orderSn: cleanChild }],
+    ['bg.logistics.shipment.result.get', { parentOrderSn: fullSn, orderSn: cleanChild }],
+    ['bg.logistics.shipment.get', { parentOrderSn: fullSn, orderSn: cleanChild }],
+    ['bg.logistics.shipment.v2.get', { parentOrderSn: cleanSn, orderSn: cleanChild }]
+  ];
+
+  for (const [ep, params] of calls) {
+    try {
+      const res = await callTemuRouterRaw(appKey, appSecret, accessToken, ep, params);
+      const parsed = extractFromPayload(res);
+      if (parsed && parsed.trackingNumber) {
+        return parsed;
+      }
+    } catch (_) {}
+  }
+  return null;
+};
+
 /**
  * Call Temu Router for APIs that return a SINGLE object (not a list/array).
  * Used for bg.logistics.address.get and similar single-record endpoints.
@@ -726,43 +811,77 @@ const syncUserTemuOrders = async (user) => {
             { temuOrderId: cleanSn },
             { temuOrderId: fullSn }
           ];
-          const trackingFields = {};
-          if (trackingNo) {
-            trackingFields.tracking = trackingNo;
-            if (trackingNo.startsWith('Z')) {
-              trackingFields.packetaBarcode = trackingNo;
-              trackingFields.packetaPacketId = trackingNo.replace(/^Z/i, '');
-              trackingFields.qrCodeData = `https://tracking.packeta.com/en/?id=${trackingNo}`;
-            } else {
-              trackingFields.qrCodeData = `https://shipstation.dhl.com/track/${trackingNo}`;
+          const temuShipTime = parseTemuTimestamp(
+            pm.shippingTime || pm.shipTime || pm.lastShipTime || pm.fulfillmentTime || ol.shippingTime || pm.updateTime
+          );
+          let resolvedTracking = trackingNo;
+          let resolvedCarrier = '';
+          let resolvedShipTime = temuShipTime;
+
+          // Check existing DB order so we preserve created_label AND fetch real tracking if missing
+          const existingShipped = await TemuOrder.findOne({ user: user._id, $or: idMatch })
+            .select('_id status tracking dhlShipmentId packetaBarcode shippedAt trackingUploadedAt createdAt temuOrderId')
+            .lean();
+
+          if (existingShipped && existingShipped.status === 'created_label') {
+            // Strictly preserve 'created_label' orders so they STAY in the Created Labels tab until printed!
+            continue;
+          }
+
+          if (existingShipped && !resolvedTracking && !existingShipped.tracking && !existingShipped.dhlShipmentId && !existingShipped.packetaBarcode) {
+            const shipMeta = await fetchTemuOrderShipmentInfo(appKey, appSecret, accessToken, fullSn, existingShipped.temuOrderId || ol.orderSn || cleanSn);
+            if (shipMeta && shipMeta.trackingNumber) {
+              resolvedTracking = shipMeta.trackingNumber;
+              resolvedCarrier = shipMeta.carrierName || '';
+              if (shipMeta.shippedAt) resolvedShipTime = shipMeta.shippedAt;
             }
           }
 
-          // 1. Only auto-move 'open' orders to 'printed' (and always set shippedAt so they never sink to last page!)
-          // Strictly preserve 'created_label' orders so they STAY in the Created Labels tab until printed!
-          await TemuOrder.updateOne(
-            { user: user._id, status: 'open', $or: idMatch },
-            {
-              $set: {
-                status: 'printed',
-                manuallyRevertedToOpen: false,
-                shippedAt: new Date(),
-                ...trackingFields
+          const trackingFields = {};
+          if (resolvedTracking) {
+            trackingFields.tracking = resolvedTracking;
+            trackingFields.trackingUploadedToTemu = true;
+            if (resolvedTracking.toUpperCase().startsWith('Z')) {
+              trackingFields.packetaBarcode = resolvedTracking;
+              trackingFields.packetaPacketId = resolvedTracking.replace(/^Z/i, '');
+              trackingFields.temuCourierName = 'Packeta';
+              trackingFields.shippingMethod = 'Packeta (Home Delivery)';
+              trackingFields.qrCodeData = `https://tracking.packeta.com/en/?id=${resolvedTracking}`;
+            } else {
+              trackingFields.qrCodeData = `https://shipstation.dhl.com/track/${resolvedTracking}`;
+              if (resolvedCarrier) {
+                trackingFields.temuCourierName = resolvedCarrier.toLowerCase().includes('packeta') ? 'Packeta'
+                  : resolvedCarrier.toLowerCase().includes('fedex') ? 'FedEx' : 'DHL';
               }
             }
-          );
-
-          // 2. If already 'printed' with missing shippedAt or tracking, backfill without changing status
-          if (Object.keys(trackingFields).length > 0) {
-            await TemuOrder.updateOne(
-              { user: user._id, status: 'printed', tracking: { $in: ['', null] }, $or: idMatch },
-              { $set: trackingFields }
-            );
           }
-          await TemuOrder.updateOne(
-            { user: user._id, status: 'printed', $or: [{ shippedAt: null }, { shippedAt: { $exists: false } }], $and: [{ $or: idMatch }] },
-            { $set: { shippedAt: new Date() } }
-          );
+
+          if (existingShipped && existingShipped.status === 'open') {
+            // Move 'open' order to 'printed' using Temu's real ship time (or existing createdAt fallback)
+            await TemuOrder.updateOne(
+              { _id: existingShipped._id, status: 'open' },
+              {
+                $set: {
+                  status: 'printed',
+                  manuallyRevertedToOpen: false,
+                  shippedAt: resolvedShipTime || existingShipped.createdAt || new Date(),
+                  ...trackingFields
+                }
+              }
+            );
+          } else if (existingShipped && existingShipped.status === 'printed') {
+            // Only backfill missing tracking or truly missing shippedAt (using real Temu ship time / createdAt, NEVER blindly Date.now()!)
+            const backfill = {};
+            if (!existingShipped.tracking && Object.keys(trackingFields).length > 0) {
+              Object.assign(backfill, trackingFields);
+            }
+            if (!existingShipped.shippedAt) {
+              backfill.shippedAt = resolvedShipTime || existingShipped.trackingUploadedAt || existingShipped.createdAt || new Date();
+            }
+            if (Object.keys(backfill).length > 0) {
+              await TemuOrder.updateOne({ _id: existingShipped._id }, { $set: backfill });
+            }
+          }
         } else if (status === 3) {
           await TemuOrder.updateOne(
             {
@@ -1692,6 +1811,7 @@ const submitTemuReturnResolution = async (integration, returnDoc, action, answer
 exports.syncUserTemuOrders = syncUserTemuOrders;
 exports.syncUserTemuReturnsAndIssues = syncUserTemuReturnsAndIssues;
 exports.uploadTrackingToTemu = uploadTrackingToTemu;
+exports.fetchTemuOrderShipmentInfo = fetchTemuOrderShipmentInfo;
 exports.fetchTemuLogisticsCarriers = fetchTemuLogisticsCarriers;
 exports.calculateTemuPackageInfo = calculateTemuPackageInfo;
 exports.submitTemuReturnResolution = submitTemuReturnResolution;

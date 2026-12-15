@@ -603,7 +603,7 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
       filter.country = req.query.country.toUpperCase();
     }
 
-    // Self-heal any printed orders that previously lost shippedAt (so they are never buried on the last page)
+    // Self-heal any printed orders that previously lost shippedAt (use trackingUploadedAt or createdAt, NEVER updatedAt so old orders don't jump to today)
     if (filter.status === 'printed') {
       try {
         await TemuOrder.updateMany(
@@ -616,7 +616,7 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
             {
               $set: {
                 shippedAt: {
-                  $ifNull: ['$trackingUploadedAt', { $ifNull: ['$updatedAt', '$createdAt'] }]
+                  $ifNull: ['$trackingUploadedAt', '$createdAt']
                 }
               }
             }
@@ -747,6 +747,63 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
     counts.activity = activityCount || 0;
 
     orders = fetchedOrders;
+
+    // For Printed tab: if any displayed Temu orders are missing tracking numbers (e.g. synced from Temu shipped list),
+    // automatically backfill their real tracking number from Temu's shipment API (capped at 10 per page load for speed)
+    if (filter.status === 'printed' && Array.isArray(orders) && orders.length > 0) {
+      const missingTrackingOrders = orders
+        .filter(o => (!o.tracking || !String(o.tracking).trim()) && !o.dhlShipmentId && !o.packetaBarcode && o.orderNum)
+        .slice(0, 10);
+
+      if (missingTrackingOrders.length > 0) {
+        const integrations = (user.temuIntegrations && user.temuIntegrations.length > 0)
+          ? user.temuIntegrations.filter(i => i.isConnected && i.appKey && i.appSecret && i.accessToken)
+          : (user.temuIntegration && user.temuIntegration.isConnected && user.temuIntegration.appKey && user.temuIntegration.accessToken ? [user.temuIntegration] : []);
+
+        if (integrations.length > 0) {
+          const { fetchTemuOrderShipmentInfo } = require('../services/temuSync.service');
+          await Promise.allSettled(
+            missingTrackingOrders.map(async (ord) => {
+              for (const integ of integrations) {
+                const shipMeta = await fetchTemuOrderShipmentInfo(
+                  integ.appKey,
+                  integ.appSecret,
+                  integ.accessToken,
+                  ord.orderNum,
+                  ord.temuOrderId || ''
+                );
+                if (shipMeta && shipMeta.trackingNumber) {
+                  const trk = shipMeta.trackingNumber;
+                  const updateFields = {
+                    tracking: trk,
+                    trackingUploadedToTemu: true
+                  };
+                  if (trk.toUpperCase().startsWith('Z')) {
+                    updateFields.packetaBarcode = trk;
+                    updateFields.packetaPacketId = trk.replace(/^Z/i, '');
+                    updateFields.temuCourierName = 'Packeta';
+                    updateFields.shippingMethod = 'Packeta (Home Delivery)';
+                    updateFields.qrCodeData = `https://tracking.packeta.com/en/?id=${trk}`;
+                  } else {
+                    updateFields.qrCodeData = `https://shipstation.dhl.com/track/${trk}`;
+                    if (shipMeta.carrierName) {
+                      updateFields.temuCourierName = shipMeta.carrierName.toLowerCase().includes('packeta') ? 'Packeta'
+                        : shipMeta.carrierName.toLowerCase().includes('fedex') ? 'FedEx' : 'DHL';
+                    }
+                  }
+                  if (shipMeta.shippedAt) {
+                    updateFields.shippedAt = shipMeta.shippedAt;
+                  }
+                  Object.assign(ord, updateFields);
+                  await TemuOrder.updateOne({ _id: ord._id }, { $set: updateFields }).catch(() => {});
+                  break;
+                }
+              }
+            })
+          );
+        }
+      }
+    }
 
     if (page && limit && limit > 0) {
       const finalCount = totalFiltered !== null ? totalFiltered : (filter.status ? (counts[filter.status] || 0) : counts.total);
