@@ -162,7 +162,7 @@ const fetchTemuOrderShipmentInfo = async (appKey, appSecret, accessToken, parent
           it.companyName || it.shippingCompanyName || it.expressCompanyName || ''
         ).trim();
         const shipTime = parseTemuTimestamp(
-          it.shippingTime || it.shipTime || it.sendTime || it.createTime || it.gmtCreate || it.updateTime
+          it.shippingTime || it.shipTime || it.sendTime || it.createTime || it.gmtCreate
         );
         const packageSn = String(it.packageSn || it.package_sn || '').trim();
         return { trackingNumber: trk, carrierName: carrier, shippedAt: shipTime, packageSn };
@@ -812,7 +812,7 @@ const syncUserTemuOrders = async (user) => {
             { temuOrderId: fullSn }
           ];
           const temuShipTime = parseTemuTimestamp(
-            pm.shippingTime || pm.shipTime || pm.lastShipTime || pm.fulfillmentTime || ol.shippingTime || pm.updateTime
+            pm.shippingTime || pm.shipTime || pm.lastShipTime || pm.fulfillmentTime || ol.shippingTime
           );
           let resolvedTracking = trackingNo;
           let resolvedCarrier = '';

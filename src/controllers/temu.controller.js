@@ -9,6 +9,7 @@ const TemuFulfillmentIssue = require('../models/temuFulfillmentIssue.model');
 
 // Active Temu sync tracking to prevent overlapping sync storms
 const activeTemuSyncs = new Map();
+let repairedDec15MisstampedShippedAt = false;
 
 const buildFallbackProducts = (keyword) => {
   const normalized = keyword ? keyword.trim() : 'featured';
@@ -606,6 +607,44 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
     // Self-heal any printed orders that previously lost shippedAt (use trackingUploadedAt or createdAt, NEVER updatedAt so old orders don't jump to today)
     if (filter.status === 'printed') {
       try {
+        if (!repairedDec15MisstampedShippedAt) {
+          repairedDec15MisstampedShippedAt = true;
+          const dec11Start = new Date('2026-12-11T00:00:00.000Z');
+          const dec15Start = new Date('2026-12-15T00:00:00.000Z');
+          const dec16Start = new Date('2026-12-16T00:00:00.000Z');
+          const backfillWinStart = new Date('2026-12-15T16:50:00.000Z');
+          const backfillWinEnd = new Date('2026-12-15T17:45:00.000Z');
+          // Restore historical printed orders whose shippedAt was falsely stamped from updatedAt during the earlier backfill
+          await TemuOrder.updateMany(
+            {
+              status: 'printed',
+              $and: [
+                {
+                  $or: [
+                    { trackingUploadedAt: null },
+                    { trackingUploadedAt: { $exists: false } },
+                    { trackingUploadedAt: { $lt: dec15Start } }
+                  ]
+                },
+                {
+                  $or: [
+                    { createdAt: { $lt: dec11Start }, shippedAt: { $gte: dec15Start, $lt: dec16Start } },
+                    { createdAt: { $lt: dec15Start }, shippedAt: { $gte: backfillWinStart, $lte: backfillWinEnd } }
+                  ]
+                }
+              ]
+            },
+            [
+              {
+                $set: {
+                  shippedAt: {
+                    $ifNull: ['$trackingUploadedAt', '$createdAt']
+                  }
+                }
+              }
+            ]
+          );
+        }
         await TemuOrder.updateMany(
           {
             user: userId,
@@ -648,8 +687,8 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
         if (endBound) rangeCond.$lte = endBound;
         const dateOrCond = [
           { shippedAt: rangeCond },
-          { shippedAt: null, updatedAt: rangeCond },
-          { shippedAt: { $exists: false }, updatedAt: rangeCond }
+          { shippedAt: null, createdAt: rangeCond },
+          { shippedAt: { $exists: false }, createdAt: rangeCond }
         ];
         if (filter.$or) {
           filter.$and = [ ...(filter.$and || []), { $or: filter.$or }, { $or: dateOrCond } ];
