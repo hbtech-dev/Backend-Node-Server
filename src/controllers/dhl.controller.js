@@ -467,9 +467,11 @@ exports.markPrinted = catchAsync(async (req, res, next) => {
       }
 
       if (order) {
+        const wasAlreadyPrinted = order.status === 'printed';
         order.status = 'printed';
         order.manuallyRevertedToOpen = false;
-        if (!order.shippedAt) {
+        // Refresh shippedAt when transitioning into Printed so today's printed orders always sort under today
+        if (!wasAlreadyPrinted || !order.shippedAt) {
           order.shippedAt = new Date();
         }
         if (req.body && req.body.isDispatched) {

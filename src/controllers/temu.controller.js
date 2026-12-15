@@ -603,6 +603,65 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
       filter.country = req.query.country.toUpperCase();
     }
 
+    // Self-heal any printed orders that previously lost shippedAt (so they are never buried on the last page)
+    if (filter.status === 'printed') {
+      try {
+        await TemuOrder.updateMany(
+          {
+            user: userId,
+            status: 'printed',
+            $or: [{ shippedAt: null }, { shippedAt: { $exists: false } }]
+          },
+          [
+            {
+              $set: {
+                shippedAt: {
+                  $ifNull: ['$trackingUploadedAt', { $ifNull: ['$updatedAt', '$createdAt'] }]
+                }
+              }
+            }
+          ]
+        );
+      } catch (_) {
+        // Ignore on older MongoDB servers without pipeline updates
+      }
+    }
+
+    // Printed tab date range filter (supports ISO timestamps from client timezone or YYYY-MM-DD)
+    if (filter.status === 'printed' && (req.query.startDate || req.query.endDate)) {
+      const parseBound = (val, isEnd) => {
+        if (!val) return null;
+        const s = String(val).trim();
+        if (!s) return null;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+          const d = new Date(`${s}T${isEnd ? '23:59:59.999' : '00:00:00.000'}Z`);
+          return isNaN(d.getTime()) ? null : d;
+        }
+        const d = new Date(s);
+        return isNaN(d.getTime()) ? null : d;
+      };
+      const startBound = parseBound(req.query.startDate, false);
+      const endBound = parseBound(req.query.endDate, true);
+      if (startBound || endBound) {
+        const rangeCond = {};
+        if (startBound) rangeCond.$gte = startBound;
+        if (endBound) rangeCond.$lte = endBound;
+        const dateOrCond = [
+          { shippedAt: rangeCond },
+          { shippedAt: null, updatedAt: rangeCond },
+          { shippedAt: { $exists: false }, updatedAt: rangeCond }
+        ];
+        if (filter.$or) {
+          filter.$and = [ ...(filter.$and || []), { $or: filter.$or }, { $or: dateOrCond } ];
+          delete filter.$or;
+        } else if (filter.$and) {
+          filter.$and.push({ $or: dateOrCond });
+        } else {
+          filter.$or = dateOrCond;
+        }
+      }
+    }
+
     if (req.query.search && req.query.search.trim()) {
       const s = req.query.search.trim();
       const searchCond = [
@@ -613,6 +672,8 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
       if (filter.$or) {
         filter.$and = [ ...(filter.$and || []), { $or: filter.$or }, { $or: searchCond } ];
         delete filter.$or;
+      } else if (filter.$and) {
+        filter.$and.push({ $or: searchCond });
       } else {
         filter.$or = searchCond;
       }

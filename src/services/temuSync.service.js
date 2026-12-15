@@ -509,33 +509,36 @@ const fetchTemuLogisticsAddresses = async (appKey, appSecret, accessToken, order
         const pm = detail.parentOrderMap || {};
         const ol = (detail.orderList || [])[0] || {};
 
-        // If Temu detail confirms this order is already shipped (status 4) or completed (status 5), mark it printed (unless awaiting warehouse dispatch in created_label)
+        // If Temu detail confirms this order is already shipped (status 4) or completed (status 5),
+        // only move 'open' orders to 'printed' — NEVER yank 'created_label' orders out of Created Labels tab
+        // and NEVER overwrite an already-printed order's shippedAt date!
         const orderCurrentStatus = pm.parentOrderStatus ?? detail.parentOrderStatus;
         if (orderCurrentStatus === 4 || orderCurrentStatus === 5) {
           const detailTracking = (
             pm.trackingNo || pm.tracking_no || pm.waybillNo || pm.waybill_no || pm.expressNo || pm.express_no ||
             detail.trackingNo || detail.tracking_no || ol.trackingNo || ol.tracking_no || ''
           );
-          const $set = { manuallyRevertedToOpen: false };
-          if (detailTracking) {
-            $set.tracking = detailTracking;
-            $set.qrCodeData = `https://shipstation.dhl.com/track/${detailTracking}`;
-          }
-          const query = {
-            $or: [
-              { orderNum: rawOrderSn },
-              { orderNum: fullSn },
-              { orderNum: cleanSn },
-              { temuOrderId: cleanSn }
-            ]
+          const idMatch = [
+            { orderNum: rawOrderSn },
+            { orderNum: fullSn },
+            { orderNum: cleanSn },
+            { temuOrderId: cleanSn }
+          ];
+          const $setOpenToPrinted = {
+            status: 'printed',
+            manuallyRevertedToOpen: false,
+            shippedAt: new Date()
           };
-          if (orderCurrentStatus === 4) {
-            query.status = { $ne: 'created_label' };
-            $set.status = 'printed';
-          } else {
-            $set.status = 'printed';
+          if (detailTracking) {
+            $setOpenToPrinted.tracking = detailTracking;
+            $setOpenToPrinted.qrCodeData = detailTracking.startsWith('Z')
+              ? `https://tracking.packeta.com/en/?id=${detailTracking}`
+              : `https://shipstation.dhl.com/track/${detailTracking}`;
           }
-          TemuOrder.updateOne(query, { $set }).catch(err => console.warn('Error auto-marking shipped order:', err.message));
+          TemuOrder.updateOne(
+            { status: 'open', $or: idMatch },
+            { $set: $setOpenToPrinted }
+          ).catch(err => console.warn('Error auto-marking shipped order:', err.message));
         }
 
         const isDirectAddressObject = Boolean(
@@ -716,33 +719,50 @@ const syncUserTemuOrders = async (user) => {
         const cleanSn = orderSn.replace(/^PO-/i, '');
 
         if (status === 4 || status === 5) {
-          const $set = { manuallyRevertedToOpen: false };
+          const idMatch = [
+            { orderNum: orderSn },
+            { orderNum: fullSn },
+            { orderNum: cleanSn },
+            { temuOrderId: cleanSn },
+            { temuOrderId: fullSn }
+          ];
+          const trackingFields = {};
           if (trackingNo) {
-            $set.tracking = trackingNo;
+            trackingFields.tracking = trackingNo;
             if (trackingNo.startsWith('Z')) {
-              $set.packetaBarcode = trackingNo;
-              $set.packetaPacketId = trackingNo.replace(/^Z/i, '');
-              $set.qrCodeData = `https://tracking.packeta.com/en/${trackingNo}`;
+              trackingFields.packetaBarcode = trackingNo;
+              trackingFields.packetaPacketId = trackingNo.replace(/^Z/i, '');
+              trackingFields.qrCodeData = `https://tracking.packeta.com/en/?id=${trackingNo}`;
             } else {
-              $set.qrCodeData = `https://shipstation.dhl.com/track/${trackingNo}`;
+              trackingFields.qrCodeData = `https://shipstation.dhl.com/track/${trackingNo}`;
             }
           }
-          const query = {
-            user: user._id,
-            $or: [
-              { orderNum: orderSn },
-              { orderNum: fullSn },
-              { orderNum: cleanSn },
-              { temuOrderId: cleanSn },
-              { temuOrderId: fullSn }
-            ]
-          };
-          if (status === 4) {
-            $set.status = 'printed';
-          } else {
-            $set.status = 'printed';
+
+          // 1. Only auto-move 'open' orders to 'printed' (and always set shippedAt so they never sink to last page!)
+          // Strictly preserve 'created_label' orders so they STAY in the Created Labels tab until printed!
+          await TemuOrder.updateOne(
+            { user: user._id, status: 'open', $or: idMatch },
+            {
+              $set: {
+                status: 'printed',
+                manuallyRevertedToOpen: false,
+                shippedAt: new Date(),
+                ...trackingFields
+              }
+            }
+          );
+
+          // 2. If already 'printed' with missing shippedAt or tracking, backfill without changing status
+          if (Object.keys(trackingFields).length > 0) {
+            await TemuOrder.updateOne(
+              { user: user._id, status: 'printed', tracking: { $in: ['', null] }, $or: idMatch },
+              { $set: trackingFields }
+            );
           }
-          await TemuOrder.updateOne(query, { $set });
+          await TemuOrder.updateOne(
+            { user: user._id, status: 'printed', $or: [{ shippedAt: null }, { shippedAt: { $exists: false } }], $and: [{ $or: idMatch }] },
+            { $set: { shippedAt: new Date() } }
+          );
         } else if (status === 3) {
           await TemuOrder.updateOne(
             {
@@ -1008,7 +1028,7 @@ const syncUserTemuOrders = async (user) => {
             const ids = toMarkPrinted.map(o => o._id);
             await TemuOrder.updateMany(
               { _id: { $in: ids } },
-              { $set: { status: 'printed', manuallyRevertedToOpen: false } }
+              { $set: { status: 'printed', manuallyRevertedToOpen: false, shippedAt: new Date() } }
             );
             console.info(`[${shopName}] Reconciled ${toMarkPrinted.length} stale completed order(s) to printed.`);
           }
