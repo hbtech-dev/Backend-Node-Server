@@ -35,6 +35,8 @@ router.post('/printed-pack/scan', printedPackController.scanPrintedOrderItem);
 router.post('/printed-pack/reset', printedPackController.resetPrintedOrderPack);
 router.get('/inbound-shipments', printedPackController.getInboundShipments);
 router.post('/inbound-shipments', printedPackController.createInboundShipment);
+router.post('/inbound-shipments/sync-all', printedPackController.syncAllInboundTracking);
+router.post('/inbound-shipments/:id/sync-tracking', printedPackController.syncInboundShipmentTracking);
 router.put('/inbound-shipments/:id', printedPackController.updateInboundShipment);
 router.post('/inbound-shipments/:id/receive-stock', printedPackController.receiveInboundShipmentStock);
 router.delete('/inbound-shipments/:id', printedPackController.deleteInboundShipment);

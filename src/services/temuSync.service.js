@@ -1376,18 +1376,20 @@ const uploadTrackingToTemu = async (user, order) => {
   const cleanTrkUpper = String(order.tracking || "").trim().toUpperCase();
   const methodLower = String(order.shippingMethod || "").toLowerCase();
   const isFedEx = Boolean(methodLower.includes("fedex"));
-  const isExplicitDhl = Boolean(
+  // Genuine Packeta Z+digits tracking or numeric packetId ALWAYS takes priority over stale shippingMethod text (e.g. Estonia EE)
+  const hasRealPacketaTracking = /^Z\d{8,}$/.test(cleanTrkUpper);
+  const hasRealPacketaId = /^\d{8,}$/.test(String(order.packetaPacketId || "").trim());
+  const isExplicitDhl = !hasRealPacketaTracking && !hasRealPacketaId && Boolean(
     /^(LG|CH|0034|JJD|CY|CL|CD|RR|RX)/i.test(cleanTrkUpper) ||
     String(order.packetaCarrierId || "").toUpperCase() === "DHL" ||
     methodLower.includes("dhl") ||
     methodLower.includes("warenpost") ||
     methodLower.includes("kleinpaket")
   );
-  const hasRealPacketaId = /^\d{8,}$/.test(String(order.packetaPacketId || "").trim());
   const isPacketa = !isFedEx && !isExplicitDhl && Boolean(
-    methodLower.includes("packeta") ||
+    hasRealPacketaTracking ||
     hasRealPacketaId ||
-    /^Z\d{8,}$/.test(cleanTrkUpper)
+    methodLower.includes("packeta")
   );
   const isDHL = !isPacketa && !isFedEx;
 

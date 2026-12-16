@@ -2645,16 +2645,17 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
   const tracking = String(order.tracking || order.dhlShipmentId || order.packetaBarcode || '').trim();
   const trkUpper = tracking.toUpperCase();
   const methodLower = String(order.shippingMethod || '').toLowerCase();
-  const isExplicitDhl = Boolean(
+  const hasRealPacketaTracking = /^Z\d{8,}$/.test(trkUpper);
+  const hasRealPacketaId = /^\d{8,}$/.test(String(order.packetaPacketId || '').trim());
+  const isExplicitDhl = !hasRealPacketaTracking && !hasRealPacketaId && Boolean(
     /^(LG|CH|0034|JJD|CY|CL|CD|RR|RX)/i.test(trkUpper) ||
     String(order.packetaCarrierId || '').toUpperCase() === 'DHL' ||
     methodLower.includes('dhl') ||
     methodLower.includes('warenpost') ||
     methodLower.includes('kleinpaket')
   );
-  const hasRealPacketaId = /^\d{8,}$/.test(String(order.packetaPacketId || '').trim());
   const isPacketa = !isExplicitDhl && Boolean(
-    /^Z\d{8,}$/.test(trkUpper) ||
+    hasRealPacketaTracking ||
     hasRealPacketaId ||
     methodLower.includes('packeta')
   );

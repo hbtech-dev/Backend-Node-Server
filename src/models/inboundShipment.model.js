@@ -84,6 +84,47 @@ const inboundShipmentSchema = new mongoose.Schema(
     stockAddedAt: {
       type: Date,
       default: null
+    },
+    // Live carrier tracking telemetry (jh-speedy.cn, etc.)
+    liveStatus: {
+      type: String,
+      default: ''
+    },
+    liveLocation: {
+      type: String,
+      default: ''
+    },
+    liveEventTitle: {
+      type: String,
+      default: ''
+    },
+    liveEventTime: {
+      type: String,
+      default: ''
+    },
+    distanceToWarehouseKm: {
+      type: Number,
+      default: null
+    },
+    liveEstDeliveryDate: {
+      type: String,
+      default: ''
+    },
+    liveEstDaysRemaining: {
+      type: Number,
+      default: null
+    },
+    liveEvents: [
+      {
+        time: { type: String, default: '' },
+        title: { type: String, default: '' },
+        description: { type: String, default: '' },
+        location: { type: String, default: '' }
+      }
+    ],
+    lastTrackedAt: {
+      type: Date,
+      default: null
     }
   },
   {

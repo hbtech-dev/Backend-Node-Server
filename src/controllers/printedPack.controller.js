@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const crypto = require('crypto');
+const https = require('https');
 const TemuOrder = require('../models/temuOrder.model');
 const EbayOrder = require('../models/ebayOrder.model');
 const InventoryItem = require('../models/inventoryItem.model');
@@ -380,6 +381,12 @@ exports.createInboundShipment = catchAsync(async (req, res, next) => {
     upsTrackingNumber: body.upsTrackingNumber || '',
     notes: body.notes || ''
   });
+
+  // Automatically sync live tracking (distance km + ETA) right after creating a jh-speedy shipment
+  if (isJhSpeedyTrackable(shipment)) {
+    await refreshSingleInboundShipment(shipment, req.user).catch(() => {});
+  }
+
   res.status(201).json({
     status: 'success',
     data: { shipment }
@@ -417,9 +424,292 @@ exports.updateInboundShipment = catchAsync(async (req, res, next) => {
   if (!shipment) {
     return next(new AppError('Inbound shipment not found.', 404));
   }
+  if (req.body.trackingNumber && isJhSpeedyTrackable(shipment)) {
+    await refreshSingleInboundShipment(shipment, req.user).catch(() => {});
+  }
   res.status(200).json({
     status: 'success',
     data: { shipment }
+  });
+});
+
+// --- Live jh-speedy.cn Tracking + Warehouse Distance (km) + Live ETA Engine ---
+// Coordinates along the China -> Central Asia -> Russia -> Belarus -> Baltics -> EU -> Germany freight corridor
+const FREIGHT_CORRIDOR_LOCATIONS = [
+  // Germany & EU destination hubs
+  { keys: ['dortmund', '多特蒙德'], name: 'Dortmund, Germany', lat: 51.5136, lng: 7.4653, inEu: true },
+  { keys: ['duisburg', '杜伊斯堡'], name: 'Duisburg, Germany', lat: 51.4344, lng: 6.7623, inEu: true },
+  { keys: ['hamburg', '汉堡'], name: 'Hamburg, Germany', lat: 53.5511, lng: 9.9937, inEu: true },
+  { keys: ['frankfurt', '法兰克福'], name: 'Frankfurt, Germany', lat: 50.1109, lng: 8.6821, inEu: true },
+  { keys: ['berlin', '柏林'], name: 'Berlin, Germany', lat: 52.5200, lng: 13.4050, inEu: true },
+  { keys: ['munich', 'münchen', '慕尼黑'], name: 'Munich, Germany', lat: 48.1351, lng: 11.5820, inEu: true },
+  { keys: ['cologne', 'köln', '科隆'], name: 'Cologne, Germany', lat: 50.9375, lng: 6.9603, inEu: true },
+  { keys: ['leipzig', '莱比锡'], name: 'Leipzig, Germany', lat: 51.3397, lng: 12.3731, inEu: true },
+  { keys: ['herne', 'bochum', 'essen', 'düsseldorf', 'dusseldorf'], name: 'NRW Hub, Germany', lat: 51.5000, lng: 7.2000, inEu: true },
+  { keys: ['rotterdam', '鹿特丹'], name: 'Rotterdam, Netherlands', lat: 51.9244, lng: 4.4777, inEu: true },
+  { keys: ['amsterdam', '阿姆斯特丹', 'netherlands', '荷兰'], name: 'Netherlands', lat: 52.3676, lng: 4.9041, inEu: true },
+  { keys: ['belgium', 'liege', 'antwerp', '比利时'], name: 'Belgium', lat: 50.8503, lng: 4.3517, inEu: true },
+  // Poland & Baltics (EU entry hubs)
+  { keys: ['malaszewicze', '马拉舍维奇'], name: 'Małaszewicze, Poland', lat: 52.0233, lng: 23.5269, inEu: true },
+  { keys: ['warsaw', '华沙'], name: 'Warsaw, Poland', lat: 52.2297, lng: 21.0122, inEu: true },
+  { keys: ['poznan', '波兹南'], name: 'Poznań, Poland', lat: 52.4064, lng: 16.9252, inEu: true },
+  { keys: ['poland', '波兰'], name: 'Poland', lat: 52.0693, lng: 19.4803, inEu: true },
+  { keys: ['里加', 'riga'], name: 'Riga, Latvia', lat: 56.9496, lng: 24.1052, inEu: true },
+  { keys: ['利佩亚', '利耶帕亚', 'liepaja'], name: 'Liepāja, Latvia', lat: 56.5047, lng: 21.0108, inEu: true },
+  { keys: ['克拉斯拉瓦', 'kraslava'], name: 'Krāslava, Latvia (EU Entry)', lat: 55.8951, lng: 27.1679, inEu: true },
+  { keys: ['拉脱维亚', 'latvia'], name: 'Latvia (EU)', lat: 56.8796, lng: 24.6032, inEu: true },
+  { keys: ['立陶宛', 'lithuania', 'vilnius', 'kaunas'], name: 'Lithuania (EU)', lat: 54.6872, lng: 25.2797, inEu: true },
+  { keys: ['爱沙尼亚', 'estonia', 'tallinn'], name: 'Estonia (EU)', lat: 59.4370, lng: 24.7536, inEu: true },
+  { keys: ['已入欧盟', 'entered eu', 'eu customs'], name: 'EU Border Entry', lat: 55.8951, lng: 27.1679, inEu: true },
+  // Belarus & Russia
+  { keys: ['维捷布斯克', 'vitebsk'], name: 'Vitebsk, Belarus', lat: 55.1904, lng: 30.2049, inEu: false },
+  { keys: ['布列斯特', 'brest'], name: 'Brest, Belarus', lat: 52.0976, lng: 23.7341, inEu: false },
+  { keys: ['明斯克', 'minsk'], name: 'Minsk, Belarus', lat: 53.9006, lng: 27.5590, inEu: false },
+  { keys: ['白俄罗斯', 'belarus'], name: 'Belarus', lat: 53.9006, lng: 27.5590, inEu: false },
+  { keys: ['莫斯科', 'moscow'], name: 'Moscow Region, Russia', lat: 55.7558, lng: 37.6173, inEu: false },
+  { keys: ['莫克尚斯基', 'penza', 'mokshan'], name: 'Mokshansky (Penza), Russia', lat: 53.4375, lng: 44.6133, inEu: false },
+  { keys: ['库尔干', 'kurgan'], name: 'Kurgan Oblast, Russia', lat: 55.4410, lng: 65.3411, inEu: false },
+  { keys: ['叶卡捷琳堡', 'yekaterinburg'], name: 'Yekaterinburg, Russia', lat: 56.8389, lng: 60.6057, inEu: false },
+  { keys: ['俄罗斯', 'russia'], name: 'Russia', lat: 55.7558, lng: 44.0000, inEu: false },
+  // Kazakhstan & China border ports
+  { keys: ['东哈萨克斯坦', 'east kazakhstan'], name: 'East Kazakhstan', lat: 49.9483, lng: 82.6285, inEu: false },
+  { keys: ['哈萨克斯坦', 'kazakhstan', 'almaty', 'astana'], name: 'Kazakhstan', lat: 48.0196, lng: 66.9237, inEu: false },
+  { keys: ['巴克图', 'baktu', 'bakhty'], name: 'Baktu Border Port, Xinjiang', lat: 46.6626, lng: 82.7852, inEu: false },
+  { keys: ['霍尔果斯', 'khorgos'], name: 'Khorgos Border Port, Xinjiang', lat: 44.2144, lng: 80.4086, inEu: false },
+  { keys: ['阿拉山口', 'alashankou'], name: 'Alashankou Port, Xinjiang', lat: 45.1704, lng: 82.5677, inEu: false },
+  { keys: ['新疆', 'xinjiang', 'urumqi', '乌鲁木齐'], name: 'Xinjiang, China', lat: 43.8256, lng: 87.6168, inEu: false },
+  { keys: ['陕西', 'shanxi', 'shaanxi', 'xi\'an', 'xian', '西安'], name: 'Shaanxi (Xi\'an), China', lat: 34.3416, lng: 108.9398, inEu: false },
+  { keys: ['义乌', 'yiwu'], name: 'Yiwu, China', lat: 29.3069, lng: 120.0750, inEu: false },
+  { keys: ['上海', 'shanghai'], name: 'Shanghai, China', lat: 31.2304, lng: 121.4737, inEu: false },
+  { keys: ['广州', 'guangzhou'], name: 'Guangzhou, China', lat: 23.1291, lng: 113.2644, inEu: false },
+  { keys: ['深圳', 'shenzhen', '锦联华南'], name: 'Shenzhen, China', lat: 22.5431, lng: 114.0579, inEu: false },
+  { keys: ['china', '中国', 'cn'], name: 'China', lat: 30.5728, lng: 104.0668, inEu: false }
+];
+
+const DEFAULT_WAREHOUSE_COORDS = { name: 'Dortmund, Germany', lat: 51.5136, lng: 7.4653 };
+
+const getWarehouseCoords = (user) => {
+  const city = String(user?.cityName || '').trim().toLowerCase();
+  if (city) {
+    const match = FREIGHT_CORRIDOR_LOCATIONS.find((loc) => loc.keys.some((k) => city.includes(k)));
+    if (match) return { name: match.name, lat: match.lat, lng: match.lng };
+  }
+  return DEFAULT_WAREHOUSE_COORDS;
+};
+
+const haversineRoadKm = (lat1, lng1, lat2, lng2) => {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const straightKm = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  // Multiply by 1.18 road/rail routing factor for realistic land transit distance
+  return Math.round(straightKm * 1.18);
+};
+
+const detectLocationFromEvent = (ev) => {
+  if (!ev) return null;
+  const combined = `${ev.location || ''} ${ev.title || ''} ${ev.description || ''}`.toLowerCase();
+  // Skip generic label-creation events that mention "Germany" or "DE" before departure from China
+  const isPreDepartureLabel =
+    combined.includes('created a label') ||
+    combined.includes('标签已创建') ||
+    combined.includes('ups has not received') ||
+    combined.includes('ups还没收到');
+  if (isPreDepartureLabel) return null;
+
+  for (const loc of FREIGHT_CORRIDOR_LOCATIONS) {
+    if (loc.keys.some((k) => combined.includes(k))) {
+      return loc;
+    }
+  }
+  return null;
+};
+
+const fetchJhSpeedyTrackingJson = (trackingNo) => {
+  return new Promise((resolve, reject) => {
+    const url = `https://www.jh-speedy.cn/api/tracking?no=${encodeURIComponent(String(trackingNo).trim())}`;
+    const req = https.get(
+      url,
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) EderApp/1.0'
+        },
+        timeout: 10000
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => {
+          try {
+            const json = JSON.parse(body);
+            resolve(json);
+          } catch (e) {
+            reject(new Error('Invalid JSON from jh-speedy'));
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('jh-speedy tracking request timed out'));
+    });
+    req.on('error', reject);
+  });
+};
+
+const isJhSpeedyTrackable = (shipment) => {
+  const trk = String(shipment?.trackingNumber || '').trim();
+  if (!trk) return false;
+  const prov = String(shipment?.trackingProvider || '').toLowerCase();
+  const link = String(shipment?.trackingWeblink || '').toLowerCase();
+  return prov.includes('jh') || link.includes('jh-speedy') || /^JH\d+/i.test(trk);
+};
+
+const refreshSingleInboundShipment = async (shipment, user) => {
+  const trk = String(shipment.trackingNumber || '').trim();
+  if (!trk) return { synced: false, reason: 'No tracking number' };
+
+  const json = await fetchJhSpeedyTrackingJson(trk);
+  const trkData = json?.data?.tracking;
+  if (!json?.data?.found || !trkData) {
+    return { synced: false, reason: 'Tracking number not found on jh-speedy' };
+  }
+
+  const events = Array.isArray(trkData.events) ? trkData.events : [];
+  const latestEvent = events[0] || null;
+  const rawStatus = String(trkData.status || trkData.milestone || '').toUpperCase();
+
+  // Detect live location (scan newest events first, skipping pre-departure UPS label creation)
+  let detectedLoc = null;
+  for (const ev of events) {
+    detectedLoc = detectLocationFromEvent(ev);
+    if (detectedLoc) break;
+  }
+
+  const warehouse = getWarehouseCoords(user);
+  let distanceKm = null;
+  let estDays = null;
+  let estDateStr = '';
+
+  if (rawStatus === 'DELIVERED') {
+    distanceKm = 0;
+    estDays = 0;
+    estDateStr = latestEvent?.time ? String(latestEvent.time).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    shipment.status = 'Delivered';
+  } else {
+    if (rawStatus === 'IN_TRANSIT' || events.length > 1) {
+      shipment.status = 'In Transit';
+    }
+    if (detectedLoc) {
+      distanceKm = haversineRoadKm(detectedLoc.lat, detectedLoc.lng, warehouse.lat, warehouse.lng);
+      if (distanceKm < 25) distanceKm = 0;
+    }
+
+    if (trkData.etaAt) {
+      const etaObj = new Date(trkData.etaAt);
+      if (!isNaN(etaObj.getTime())) {
+        estDateStr = etaObj.toISOString().slice(0, 10);
+        estDays = Math.max(0, Math.ceil((etaObj.getTime() - Date.now()) / 86400000));
+      }
+    } else if (distanceKm !== null) {
+      // Realistic land/rail freight ETA from current hub to German warehouse
+      if (distanceKm <= 100) estDays = 1;
+      else if (distanceKm <= 500) estDays = 2;
+      else if (detectedLoc?.inEu) estDays = Math.max(2, Math.ceil(distanceKm / 360) + 1);
+      else if (distanceKm <= 3000) estDays = Math.ceil(distanceKm / 340) + 3; // includes EU border crossing
+      else if (distanceKm <= 6500) estDays = Math.ceil(distanceKm / 420) + 5;
+      else estDays = Math.ceil(distanceKm / 460) + 7;
+
+      const baseDate = new Date();
+      baseDate.setDate(baseDate.getDate() + estDays);
+      estDateStr = baseDate.toISOString().slice(0, 10);
+    }
+  }
+
+  // Auto-populate UPS transfer number if jh-speedy returned one (e.g. 1Z0R6D916838105964)
+  if (trkData.transferNo && /^1Z/i.test(String(trkData.transferNo).trim()) && !shipment.upsTrackingNumber) {
+    shipment.upsTrackingNumber = String(trkData.transferNo).trim();
+  }
+
+  shipment.liveStatus = rawStatus || 'IN_TRANSIT';
+  shipment.liveLocation = detectedLoc ? detectedLoc.name : (latestEvent?.location || '');
+  shipment.liveEventTitle = latestEvent ? String(latestEvent.title || latestEvent.description || '').trim() : '';
+  shipment.liveEventTime = latestEvent ? String(latestEvent.time || '').trim() : '';
+  shipment.distanceToWarehouseKm = distanceKm;
+  shipment.liveEstDeliveryDate = estDateStr;
+  shipment.liveEstDaysRemaining = estDays;
+  if (estDateStr) {
+    shipment.estDeliveryDate = estDateStr;
+  }
+  shipment.liveEvents = events.slice(0, 15).map((ev) => ({
+    time: String(ev.time || ''),
+    title: String(ev.title || ''),
+    description: String(ev.description || ''),
+    location: String(ev.location || '')
+  }));
+  shipment.lastTrackedAt = new Date();
+
+  await shipment.save();
+  return { synced: true, shipment };
+};
+
+/**
+ * POST /api/v1/inventory/inbound-shipments/:id/sync-tracking
+ */
+exports.syncInboundShipmentTracking = catchAsync(async (req, res, next) => {
+  const userId = req.user._id || req.user.id;
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return next(new AppError('Invalid shipment ID.', 400));
+  }
+  const shipment = await InboundShipment.findOne({ _id: id, user: userId });
+  if (!shipment) {
+    return next(new AppError('Inbound shipment not found.', 404));
+  }
+  if (!shipment.trackingNumber) {
+    return next(new AppError('This shipment does not have a tracking number yet.', 400));
+  }
+  const result = await refreshSingleInboundShipment(shipment, req.user);
+  res.status(200).json({
+    status: 'success',
+    message: result.synced
+      ? `Synced live tracking (${shipment.liveLocation || shipment.liveStatus}${shipment.distanceToWarehouseKm !== null ? ` — ${shipment.distanceToWarehouseKm} km from warehouse` : ''})`
+      : result.reason,
+    data: { synced: result.synced, shipment }
+  });
+});
+
+/**
+ * POST /api/v1/inventory/inbound-shipments/sync-all
+ */
+exports.syncAllInboundTracking = catchAsync(async (req, res) => {
+  const userId = req.user._id || req.user.id;
+  const shipments = await InboundShipment.find({
+    user: userId,
+    trackingNumber: { $nin: ['', null] }
+  }).sort({ createdAt: -1 });
+
+  const trackable = shipments.filter(isJhSpeedyTrackable);
+  let syncedCount = 0;
+
+  await Promise.allSettled(
+    trackable.map(async (s) => {
+      try {
+        const r = await refreshSingleInboundShipment(s, req.user);
+        if (r.synced) syncedCount++;
+      } catch (_) {}
+    })
+  );
+
+  const refreshed = await InboundShipment.find({ user: userId }).sort({ createdAt: -1 }).lean();
+  res.status(200).json({
+    status: 'success',
+    message: `Synced live tracking for ${syncedCount} of ${trackable.length} jh-speedy shipment(s).`,
+    data: { syncedCount, totalTrackable: trackable.length, shipments: refreshed }
   });
 });
 
