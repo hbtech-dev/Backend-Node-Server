@@ -1355,6 +1355,32 @@ const resolvePacketaCarrierIds = async (appKey, appSecret, accessToken, countryC
   return ids;
 };
 
+const resolveOmnivaCarrierIds = async (appKey, appSecret, accessToken, countryCode = 'EE') => {
+  const ids = [];
+  try {
+    const candidates = [];
+    const regionId = ISO_TO_TEMU_REGION_ID[String(countryCode || 'EE').toUpperCase()];
+    if (regionId) {
+      const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId });
+      const regList = regRes?.logisticCompanyList || regRes?.logisticsCompanyList || regRes?.companyList || regRes?.carrierList || regRes?.carrierDTOList || (Array.isArray(regRes) ? regRes : []);
+      if (Array.isArray(regList)) candidates.push(...regList);
+    }
+    const globalList = await fetchTemuLogisticsCarriers(appKey, appSecret, accessToken);
+    if (Array.isArray(globalList)) candidates.push(...globalList);
+
+    for (const c of candidates) {
+      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.name || '').toLowerCase();
+      if (name.includes('omniva')) {
+        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.id || 0);
+        if (cid > 0 && !ids.includes(cid)) {
+          ids.push(cid);
+        }
+      }
+    }
+  } catch (_) {}
+  return ids;
+};
+
 const uploadTrackingToTemu = async (user, order) => {
   if (!user || !order || !order.tracking) return { success: false, action: 'skipped', reason: 'Missing order or tracking number' };
 
@@ -1393,21 +1419,51 @@ const uploadTrackingToTemu = async (user, order) => {
   );
   const isDHL = !isPacketa && !isFedEx;
 
-  // Clean Temu Courier Name: Packeta orders are strictly "Packeta" (even when local HD is Omniva/Speedy/DPD),
-  // DHL orders are strictly "DHL", FedEx is "FedEx"
-  const temuCourier = isFedEx ? "FedEx" : (isPacketa ? "Packeta" : "DHL");
+  // For Estonia (EE) Packeta orders, Temu Seller Center requires the Omniva tracking number (CC...EE) with courier "Omniva"
+  let trackingToSubmit = String(order.tracking || '').trim();
+  let useEstoniaOmniva = false;
+  if (isPacketa && countryCode === 'EE') {
+    let omnivaCode = String(order.externalTrackingCode || '').trim();
+    if (!omnivaCode && order.carrierStatusText) {
+      const m = String(order.carrierStatusText).match(/\b(CC[A-Z0-9]+EE)\b/i);
+      if (m && m[1]) omnivaCode = m[1].trim().toUpperCase();
+    }
+    if (!omnivaCode) {
+      try {
+        const packetaService = require('./packeta.service');
+        const ext = await packetaService.getPacketCourierNumber(order.packetaPacketId || order.tracking, user, true);
+        if (ext && ext.courierNumber) {
+          omnivaCode = ext.courierNumber.trim().toUpperCase();
+        }
+      } catch (_) {}
+    }
+    if (omnivaCode) {
+      trackingToSubmit = omnivaCode;
+      useEstoniaOmniva = true;
+      order.externalTrackingCode = omnivaCode;
+    }
+  }
 
-  // Ensure temuCourierName is updated and persisted in DB
-  if (order._id && order.temuCourierName !== temuCourier) {
-    try {
-      const TemuOrder = require("../models/temuOrder.model");
-      TemuOrder.updateOne({ _id: order._id }, { $set: { temuCourierName: temuCourier } }).catch(() => {});
-    } catch (_) {}
+  // Clean Temu Courier Name: Estonia Packeta with CC...EE uses "Omniva"; other Packeta orders are strictly "Packeta"; DHL is "DHL"; FedEx is "FedEx"
+  const temuCourier = isFedEx ? "FedEx" : (useEstoniaOmniva ? "Omniva" : (isPacketa ? "Packeta" : "DHL"));
+
+  // Ensure temuCourierName & externalTrackingCode are updated and persisted in DB
+  if (order._id) {
+    const dbPatch = {};
+    if (order.temuCourierName !== temuCourier) dbPatch.temuCourierName = temuCourier;
+    if (useEstoniaOmniva && trackingToSubmit) dbPatch.externalTrackingCode = trackingToSubmit;
+    if (Object.keys(dbPatch).length > 0) {
+      try {
+        const TemuOrder = require("../models/temuOrder.model");
+        TemuOrder.updateOne({ _id: order._id }, { $set: dbPatch }).catch(() => {});
+      } catch (_) {}
+    }
   }
 
   // Official Temu Carrier IDs:
   // DHL: strictly 141252268 (never change for DHL!)
   // FedEx: strictly 699272611
+  // Estonia Omniva: resolved dynamically via bg.logistics.companies.get (regionId 126) + carrierName "Omniva"
   // Packeta: official Temu carrier ID across EU is 998264724 (with regional Packeta lookup fallback)
   let currentCarrierId = 141252268;
   let currentCarrierName = temuCourier;
@@ -1418,6 +1474,9 @@ const uploadTrackingToTemu = async (user, order) => {
   } else if (isFedEx) {
     currentCarrierId = 699272611;
     currentCarrierName = "FedEx";
+  } else if (useEstoniaOmniva) {
+    currentCarrierId = null;
+    currentCarrierName = "Omniva";
   } else if (isPacketa) {
     currentCarrierId = 998264724;
     currentCarrierName = "Packeta";
@@ -1482,25 +1541,29 @@ const uploadTrackingToTemu = async (user, order) => {
       }));
     }
 
-    // Build candidate carrier IDs (for Packeta, include regional Packeta carrier IDs if Temu exposes another for EE/etc.)
-    const candidateCarrierIds = isPacketa
-      ? await resolvePacketaCarrierIds(appKey, appSecret, accessToken, countryCode)
-      : [currentCarrierId];
+    // Build candidate carrier IDs (for Estonia Omniva, resolve Omniva carrier IDs; for other Packeta, resolve Packeta IDs)
+    let candidateCarrierIds = [currentCarrierId];
+    if (useEstoniaOmniva) {
+      const omnivaIds = await resolveOmnivaCarrierIds(appKey, appSecret, accessToken, 'EE');
+      candidateCarrierIds = omnivaIds.length > 0 ? omnivaIds : [null];
+    } else if (isPacketa) {
+      candidateCarrierIds = await resolvePacketaCarrierIds(appKey, appSecret, accessToken, countryCode);
+    }
 
     let result = null;
 
     // 2. Try Shipment Confirmation V2 for each candidate carrier ID
     for (const cid of candidateCarrierIds) {
       usedCarrierId = cid;
-      console.log(`📤 [Temu Tracking] Confirming shipment on store "${shopName || appKey}" for ${fullParentSn} (Country: ${countryCode}, Carrier: ${currentCarrierName} [ID: ${cid}], Tracking: ${order.tracking})...`);
+      console.log(`📤 [Temu Tracking] Confirming shipment on store "${shopName || appKey}" for ${fullParentSn} (Country: ${countryCode}, Carrier: ${currentCarrierName}${cid ? ` [ID: ${cid}]` : ''}, Tracking: ${trackingToSubmit})...`);
 
       const sendItem = {
-        trackingNumber: order.tracking.trim(),
+        trackingNumber: trackingToSubmit,
         selfShippingWarehouseId: warehouseId,
         orderSendInfoList,
-        carrierId: cid,
         carrierName: currentCarrierName
       };
+      if (cid) sendItem.carrierId = cid;
 
       result = await callTemuRouterRaw(appKey, appSecret, accessToken, "bg.logistics.shipment.v2.confirm", {
         sendType: 0,
@@ -1559,35 +1622,37 @@ const uploadTrackingToTemu = async (user, order) => {
       if (existingPackageSn) {
         for (const cid of candidateCarrierIds) {
           usedCarrierId = cid;
-          console.log(`🔄 [Temu Tracking] Order ${fullParentSn} already has package ${existingPackageSn} — updating carrier to ${currentCarrierName} [ID: ${cid}] with tracking ${order.tracking}...`);
+          console.log(`🔄 [Temu Tracking] Order ${fullParentSn} already has package ${existingPackageSn} — updating carrier to ${currentCarrierName}${cid ? ` [ID: ${cid}]` : ''} with tracking ${trackingToSubmit}...`);
           const updateItem = {
             packageSn: existingPackageSn,
-            trackingNumber: order.tracking.trim(),
-            carrierId: cid,
+            trackingNumber: trackingToSubmit,
             carrierName: currentCarrierName,
             selfShippingWarehouseId: warehouseId,
             orderSendInfoList
           };
-          result = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.shipment.update', {
+          if (cid) updateItem.carrierId = cid;
+          const updatePayload = {
             parentOrderSn: fullParentSn,
             packageSn: existingPackageSn,
-            carrierId: cid,
             carrierName: currentCarrierName,
-            trackingNumber: order.tracking.trim(),
+            trackingNumber: trackingToSubmit,
             sendRequestList: JSON.stringify([updateItem])
-          });
+          };
+          if (cid) updatePayload.carrierId = cid;
+          result = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.shipment.update', updatePayload);
           if (!result) {
-            result = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.shipment.shippingtype.update', {
+            const shipTypePayload = {
               parentOrderSn: fullParentSn,
               packageSn: existingPackageSn,
-              carrierId: cid,
               carrierName: currentCarrierName,
-              trackingNumber: order.tracking.trim()
-            });
+              trackingNumber: trackingToSubmit
+            };
+            if (cid) shipTypePayload.carrierId = cid;
+            result = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.shipment.shippingtype.update', shipTypePayload);
           }
           if (result !== null && result !== false) {
             uploadAction = 'updated';
-            console.log(`✅ [Temu Tracking] Updated existing Temu package ${existingPackageSn} to ${currentCarrierName} (${order.tracking}) for ${fullParentSn}`);
+            console.log(`✅ [Temu Tracking] Updated existing Temu package ${existingPackageSn} to ${currentCarrierName} (${trackingToSubmit}) for ${fullParentSn}`);
             break;
           }
         }
@@ -1609,19 +1674,21 @@ const uploadTrackingToTemu = async (user, order) => {
             parent_order_sn: fullParentSn,
             orderSn: childOrderSn,
             order_sn: childOrderSn,
-            trackingNumber: order.tracking.trim(),
-            tracking_number: order.tracking.trim(),
+            trackingNumber: trackingToSubmit,
+            tracking_number: trackingToSubmit,
             carrierName: currentCarrierName,
             carrier_name: currentCarrierName,
             express_company_name: currentCarrierName,
             shippingMethod: currentCarrierName,
-            shipping_method: currentCarrierName,
-            carrierId: usedCarrierId,
-            expressCompanyId: usedCarrierId,
-            shippingCompanyId: usedCarrierId,
-            express_company_id: usedCarrierId,
-            shipping_company_id: usedCarrierId
+            shipping_method: currentCarrierName
           };
+          if (usedCarrierId) {
+            fallbackParams.carrierId = usedCarrierId;
+            fallbackParams.expressCompanyId = usedCarrierId;
+            fallbackParams.shippingCompanyId = usedCarrierId;
+            fallbackParams.express_company_id = usedCarrierId;
+            fallbackParams.shipping_company_id = usedCarrierId;
+          }
           result = await callTemuRouterRaw(appKey, appSecret, accessToken, endpoint, fallbackParams);
           if (result !== null && result !== false) {
             uploadAction = 'confirmed';
@@ -1651,7 +1718,8 @@ const uploadTrackingToTemu = async (user, order) => {
             $set: {
               trackingUploadedToTemu: true,
               trackingUploadedAt: new Date(),
-              temuCourierName: currentCarrierName
+              temuCourierName: currentCarrierName,
+              ...(useEstoniaOmniva ? { externalTrackingCode: trackingToSubmit } : {})
             }
           }
         );
@@ -1686,7 +1754,8 @@ const uploadTrackingToTemu = async (user, order) => {
     success: uploadedSuccessfully,
     action: uploadAction,
     carrierName: currentCarrierName,
-    carrierId: usedCarrierId
+    carrierId: usedCarrierId,
+    submittedTracking: trackingToSubmit
   };
 };
 

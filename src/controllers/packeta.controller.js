@@ -290,7 +290,12 @@ exports.createShipment = catchAsync(async (req, res, next) => {
   order.packetaPacketId = isDhlFallback ? '' : result.packetId;
   order.packetaBarcode = isDhlFallback ? '' : result.barcode;
   order.packetaCarrierId = isDhlFallback ? '' : String(result.carrierId);
-  order.temuCourierName = isDhlFallback ? 'DHL' : "Packeta";
+  if (!isDhlFallback && result.externalTrackingCode) {
+    order.externalTrackingCode = result.externalTrackingCode;
+  }
+  order.temuCourierName = isDhlFallback
+    ? 'DHL'
+    : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
   if (result.dhlShipmentId) order.dhlShipmentId = result.dhlShipmentId;
   if (result.dhlLabelUrl) order.dhlLabelUrl = result.dhlLabelUrl;
   order.shippedAt = new Date();
@@ -415,7 +420,12 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
       order.packetaPacketId = isDhlFallback ? '' : result.packetId;
       order.packetaBarcode = isDhlFallback ? '' : result.barcode;
       order.packetaCarrierId = isDhlFallback ? '' : String(result.carrierId);
-      order.temuCourierName = isDhlFallback ? 'DHL' : "Packeta";
+      if (!isDhlFallback && result.externalTrackingCode) {
+        order.externalTrackingCode = result.externalTrackingCode;
+      }
+      order.temuCourierName = isDhlFallback
+        ? 'DHL'
+        : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
       if (result.dhlShipmentId) order.dhlShipmentId = result.dhlShipmentId;
       if (result.dhlLabelUrl) order.dhlLabelUrl = result.dhlLabelUrl;
       order.shippedAt = new Date();

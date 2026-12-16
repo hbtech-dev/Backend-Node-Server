@@ -14,7 +14,7 @@ const DEFAULT_CARRIERS_BY_COUNTRY = {
   RO: { id: 762, name: "Fan Courier HD", code: "fancourier", phonePrefix: "+40", temuCourier: "Packeta" },
   HU: { id: 3828, name: "Express One HD", code: "expressone", phonePrefix: "+36", temuCourier: "Packeta" },
   LV: { id: 5063, name: "LV Omniva HD", code: "omniva_lv", phonePrefix: "+371", temuCourier: "Packeta" },
-  EE: { id: 5060, name: "EE Omniva HD", code: "omniva_ee", phonePrefix: "+372", temuCourier: "Packeta" },
+  EE: { id: 5060, name: "EE Omniva HD", code: "omniva_ee", phonePrefix: "+372", temuCourier: "Omniva" },
   PT: { id: 4655, name: "PT MRW HD", code: "mrw_pt", phonePrefix: "+351", temuCourier: "Packeta" },
   CH: { id: 29738, name: "CH Post HD", code: "chpost", phonePrefix: "+41", temuCourier: "Packeta" },
   DK: { id: 4993, name: "DK Post HD", code: "postnord", phonePrefix: "+45", temuCourier: "Packeta" },
@@ -214,15 +214,27 @@ async function createPacket({ order, user, carrierId, weight, senderLabel }) {
     const barcode = barcodeMatch ? barcodeMatch[1] : ('Z' + packetId);
     const barcodeText = barcodeTextMatch ? barcodeTextMatch[1] : barcode;
 
+    // For Estonia (EE), fetch the assigned Omniva external courier tracking number (CC...EE) immediately for Temu
+    let externalTrackingCode = '';
+    if (country === 'EE' && packetId) {
+      try {
+        const ext = await getPacketCourierNumber(packetId, user, true);
+        if (ext && ext.courierNumber) {
+          externalTrackingCode = ext.courierNumber;
+        }
+      } catch (_) {}
+    }
+
     return {
       success: true,
       packetId,
       barcode,
       barcodeText,
       trackingNumber: barcode,
+      externalTrackingCode,
       carrierId: finalCarrierId,
       carrierName,
-      temuCourier: carrierConfig.temuCourier || carrierName,
+      temuCourier: (country === 'EE' && externalTrackingCode) ? 'Omniva' : (carrierConfig.temuCourier || carrierName),
       country,
       trackingUrl: `https://tracking.packeta.com/en/?id=${barcode}`
     };
@@ -418,6 +430,70 @@ async function getPacketStatus(packetId, user) {
   return null;
 }
 
+/**
+ * Fetch external local carrier tracking number (e.g. Omniva CC...EE for Estonia) via Packeta packetCourierNumberV2
+ */
+async function getPacketCourierNumber(packetId, user, retryOnce = false) {
+  const apiPassword = (user && user.packetaIntegration && user.packetaIntegration.apiPassword) ||
+                      process.env.PACKETA_API_PASSWORD ||
+                      'ec486a9b163632ebedcfd2d081343eee';
+
+  const cleanId = String(packetId || '').replace(/^Z/i, '').trim();
+  if (!cleanId) return null;
+
+  const queryOnce = async () => {
+    const xml = `
+<packetCourierNumberV2>
+    <apiPassword>${escapeXml(apiPassword)}</apiPassword>
+    <packetId>${escapeXml(cleanId)}</packetId>
+</packetCourierNumberV2>
+    `.trim();
+    const res = await postXml(xml);
+    const resText = res.body || '';
+    if (resText.includes('<status>ok</status>')) {
+      const numMatch = resText.match(/<courierNumber>([^<]+)<\/courierNumber>/);
+      const cidMatch = resText.match(/<carrierId>([^<]+)<\/carrierId>/);
+      const cnameMatch = resText.match(/<carrierName>([^<]+)<\/carrierName>/);
+      const courierNumber = numMatch ? numMatch[1].trim() : '';
+      if (courierNumber) {
+        return {
+          success: true,
+          courierNumber,
+          carrierId: cidMatch ? cidMatch[1].trim() : '',
+          carrierName: cnameMatch ? cnameMatch[1].trim() : ''
+        };
+      }
+    }
+    return null;
+  };
+
+  try {
+    let found = await queryOnce();
+    if (!found && retryOnce) {
+      await new Promise((r) => setTimeout(r, 900));
+      found = await queryOnce();
+    }
+    if (found) return found;
+
+    // Fallback: inspect packetStatus for externalTrackingCode or CC...EE text
+    const pStatus = await getPacketStatus(cleanId, user);
+    if (pStatus && pStatus.success) {
+      const ext = pStatus.externalTrackingCode || (pStatus.statusText && (pStatus.statusText.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] || '')) || '';
+      if (ext) {
+        return {
+          success: true,
+          courierNumber: ext.trim(),
+          carrierId: '',
+          carrierName: pStatus.carrierName || 'EE Omniva HD'
+        };
+      }
+    }
+  } catch (err) {
+    console.warn(`Packeta packetCourierNumberV2 error for ${packetId}:`, err.message);
+  }
+  return null;
+}
+
 module.exports = {
   DEFAULT_CARRIERS_BY_COUNTRY,
   ALTERNATIVE_CARRIERS,
@@ -425,5 +501,6 @@ module.exports = {
   getPacketLabelPdf,
   cancelPacket,
   fetchCarriers,
-  getPacketStatus
+  getPacketStatus,
+  getPacketCourierNumber
 };

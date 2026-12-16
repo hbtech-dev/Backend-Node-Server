@@ -120,6 +120,10 @@ const ebayOrderSchema = new mongoose.Schema(
       type: String,
       default: 'DHL'
     },
+    externalTrackingCode: {
+      type: String,
+      default: ''
+    },
     isDispatched: {
       type: Boolean,
       default: false

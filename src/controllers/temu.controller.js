@@ -2151,18 +2151,21 @@ exports.uploadOrderTrackingManually = catchAsync(async (req, res, next) => {
   const refreshed = await TemuOrder.findById(order._id);
   const succeeded = Boolean(uploadResult?.success || refreshed.trackingUploadedToTemu);
   const courierUsed = uploadResult?.carrierName || refreshed.temuCourierName || 'Packeta';
+  const submittedTrk = uploadResult?.submittedTracking || (String(refreshed.country || '').toUpperCase() === 'EE' && refreshed.externalTrackingCode ? refreshed.externalTrackingCode : refreshed.tracking);
 
   res.status(200).json({
     status: "success",
     message: succeeded
       ? (uploadResult?.action === 'updated'
-          ? `Courier updated to ${courierUsed} (${refreshed.tracking}) on Temu!`
-          : `Tracking ${refreshed.tracking} (${courierUsed}) successfully submitted to Temu!`)
-      : `Temu did not accept automatic update for ${refreshed.tracking} (${courierUsed}). If already shipped on Temu, edit Courier to "${courierUsed}" in Temu Seller Center.`,
+          ? `Courier updated to ${courierUsed} (${submittedTrk}) on Temu!`
+          : `Tracking ${submittedTrk} (${courierUsed}) successfully submitted to Temu!`)
+      : `Temu did not accept automatic update for ${submittedTrk} (${courierUsed}). If already shipped on Temu, edit Courier to "${courierUsed}" with tracking "${submittedTrk}" in Temu Seller Center.`,
     data: {
       orderNum: refreshed.orderNum,
       temuOrderId: refreshed.temuOrderId,
       tracking: refreshed.tracking,
+      externalTrackingCode: refreshed.externalTrackingCode || '',
+      submittedTracking: submittedTrk,
       temuCourierName: courierUsed,
       action: uploadResult?.action || (succeeded ? 'confirmed' : 'failed'),
       trackingUploadedToTemu: succeeded,
@@ -2533,12 +2536,15 @@ exports.syncActivityCarriers = catchAsync(async (req, res) => {
       const normalizedStatus = (pStatus.isReturning && !['7', '10', '11'].includes(pStatus.statusCode))
         ? 'Returning to Sender'
         : (packetaCodeMap[pStatus.statusCode] || pStatus.codeText || 'In Transit');
+      const isEstonia = String(ord.country || '').toUpperCase() === 'EE';
+      const extCode = pStatus.externalTrackingCode || (pStatus.statusText && (pStatus.statusText.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] || '')) || ord.externalTrackingCode || '';
       const updateData = {
         carrierStatusCode: pStatus.statusCode,
         carrierStatus: normalizedStatus,
         carrierStatusText: pStatus.statusText,
         carrierStatusCheckedAt: new Date(),
-        temuCourierName: 'Packeta'
+        temuCourierName: (isEstonia && extCode) ? 'Omniva' : 'Packeta',
+        ...(extCode ? { externalTrackingCode: extCode } : {})
       };
       if (pStatus.statusCode === '7') {
         updateData.isDispatched = true;
