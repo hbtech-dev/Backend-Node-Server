@@ -143,7 +143,30 @@ const ebayOrderSchema = new mongoose.Schema(
     carrierStatusCheckedAt: {
       type: Date,
       default: null
-    }
+    },
+    packStatus: {
+      type: String,
+      enum: ['unpacked', 'in_progress', 'packed'],
+      default: 'unpacked'
+    },
+    packedAt: {
+      type: Date,
+      default: null
+    },
+    packedBy: {
+      type: String,
+      default: ''
+    },
+    packedItems: [
+      {
+        sku: { type: String, default: '' },
+        articleName: { type: String, default: '' },
+        variation: { type: String, default: '' },
+        requiredQty: { type: Number, default: 1 },
+        scannedQty: { type: Number, default: 0 },
+        lastScannedAt: { type: Date, default: null }
+      }
+    ]
   },
   {
     timestamps: true

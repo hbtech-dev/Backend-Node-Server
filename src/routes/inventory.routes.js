@@ -1,5 +1,6 @@
 const express = require('express');
 const inventoryController = require('../controllers/inventory.controller');
+const printedPackController = require('../controllers/printedPack.controller');
 const auth = require('../middlewares/auth');
 
 const router = express.Router();
@@ -30,6 +31,13 @@ router.post('/scan-rfid', inventoryController.scanRfidTag);
 router.post('/bulk-scan', inventoryController.bulkScanRfid);
 router.post('/verify-order', inventoryController.verifyOrderPick);
 router.post('/reconcile-audit', inventoryController.reconcileAudit);
+router.post('/printed-pack/scan', printedPackController.scanPrintedOrderItem);
+router.post('/printed-pack/reset', printedPackController.resetPrintedOrderPack);
+router.get('/inbound-shipments', printedPackController.getInboundShipments);
+router.post('/inbound-shipments', printedPackController.createInboundShipment);
+router.put('/inbound-shipments/:id', printedPackController.updateInboundShipment);
+router.post('/inbound-shipments/:id/receive-stock', printedPackController.receiveInboundShipmentStock);
+router.delete('/inbound-shipments/:id', printedPackController.deleteInboundShipment);
 router.get('/:id/history', inventoryController.getItemHistory);
 router.get('/:id', inventoryController.getInventoryItemById);
 router.post('/bulk-import', inventoryController.bulkImportInventory);
