@@ -256,31 +256,37 @@ const TEMU_SITE_ID_TO_COUNTRY = {
 };
 
 const COUNTRY_NAME_TO_ISO = {
-  'ITALY': 'IT', 'ITALIA': 'IT',
+  'ITALY': 'IT', 'ITALIA': 'IT', 'ITALIEN': 'IT',
   'PORTUGAL': 'PT',
   'FRANCE': 'FR', 'FRANKREICH': 'FR',
   'GERMANY': 'DE', 'DEUTSCHLAND': 'DE',
   'SPAIN': 'ES', 'ESPAÑA': 'ES', 'SPANIEN': 'ES',
   'UNITED KINGDOM': 'GB', 'GREAT BRITAIN': 'GB', 'UK': 'GB',
-  'NETHERLANDS': 'NL', 'NEDERLAND': 'NL', 'HOLLAND': 'NL',
+  'NETHERLANDS': 'NL', 'NEDERLAND': 'NL', 'HOLLAND': 'NL', 'NIEDERLANDE': 'NL',
   'AUSTRIA': 'AT', 'ÖSTERREICH': 'AT',
-  'POLAND': 'PL', 'POLSKA': 'PL',
-  'BELGIUM': 'BE', 'BELGIË': 'BE', 'BELGIQUE': 'BE',
-  'SWEDEN': 'SE', 'SVERIGE': 'SE',
-  'GREECE': 'GR', 'HELLAS': 'GR',
-  'CZECH REPUBLIC': 'CZ', 'CZECHIA': 'CZ',
-  'ROMANIA': 'RO',
-  'HUNGARY': 'HU', 'MAGYARORSZÁG': 'HU',
-  'DENMARK': 'DK', 'DANMARK': 'DK',
-  'FINLAND': 'FI', 'SUOMI': 'FI',
-  'SLOVAKIA': 'SK',
-  'CROATIA': 'HR', 'HRVATSKA': 'HR',
-  'SLOVENIA': 'SI',
-  'LITHUANIA': 'LT',
-  'LATVIA': 'LV',
-  'ESTONIA': 'EE',
-  'IRELAND': 'IE',
-  'BULGARIA': 'BG',
+  'POLAND': 'PL', 'POLSKA': 'PL', 'POLEN': 'PL',
+  'BELGIUM': 'BE', 'BELGIË': 'BE', 'BELGIQUE': 'BE', 'BELGIEN': 'BE',
+  'SWEDEN': 'SE', 'SVERIGE': 'SE', 'SCHWEDEN': 'SE',
+  'GREECE': 'GR', 'HELLAS': 'GR', 'ΕΛΛΑΔΑ': 'GR', 'ΕΛΛΆΔΑ': 'GR', 'GRIECHENLAND': 'GR',
+  'CYPRUS': 'CY', 'ΚΥΠΡΟΣ': 'CY', 'ΚΎΠΡΟΣ': 'CY', 'ZYPERN': 'CY', 'CHYPRE': 'CY', 'KIBRIS': 'CY', 'REPUBLIC OF CYPRUS': 'CY',
+  'MALTA': 'MT',
+  'LUXEMBOURG': 'LU', 'LUXEMBURG': 'LU',
+  'NORWAY': 'NO', 'NORGE': 'NO', 'NORWEGEN': 'NO',
+  'ICELAND': 'IS', 'ÍSLAND': 'IS', 'ISLAND': 'IS',
+  'LIECHTENSTEIN': 'LI',
+  'CZECH REPUBLIC': 'CZ', 'CZECHIA': 'CZ', 'ČESKO': 'CZ', 'ČESKÁ REPUBLIKA': 'CZ', 'TSCHECHIEN': 'CZ',
+  'ROMANIA': 'RO', 'ROMÂNIA': 'RO', 'RUMÄNIEN': 'RO',
+  'HUNGARY': 'HU', 'MAGYARORSZÁG': 'HU', 'UNGARN': 'HU',
+  'DENMARK': 'DK', 'DANMARK': 'DK', 'DÄNEMARK': 'DK',
+  'FINLAND': 'FI', 'SUOMI': 'FI', 'FINNLAND': 'FI',
+  'SLOVAKIA': 'SK', 'SLOVENSKO': 'SK', 'SLOWAKEI': 'SK',
+  'CROATIA': 'HR', 'HRVATSKA': 'HR', 'KROATIEN': 'HR',
+  'SLOVENIA': 'SI', 'SLOVENIJA': 'SI', 'SLOWENIEN': 'SI',
+  'LITHUANIA': 'LT', 'LIETUVA': 'LT', 'LITAUEN': 'LT',
+  'LATVIA': 'LV', 'LATVIJA': 'LV', 'LETTLAND': 'LV',
+  'ESTONIA': 'EE', 'EESTI': 'EE', 'ESTLAND': 'EE',
+  'IRELAND': 'IE', 'IRLAND': 'IE',
+  'BULGARIA': 'BG', 'БЪЛГАРИЯ': 'BG', 'BULGARIEN': 'BG',
   'SWITZERLAND': 'CH', 'SCHWEIZ': 'CH', 'SUISSE': 'CH',
   'UNITED STATES': 'US', 'USA': 'US',
   'CANADA': 'CA',
@@ -291,7 +297,7 @@ const COUNTRY_NAME_TO_ISO = {
 // like CA (Canton Aargau), CA (Catalonia code), etc. being misread as Canada
 const VALID_COUNTRY_CODES = new Set([
   'GB','DE','FR','IT','ES','PT','NL','AT','PL','BE','SE','GR','CZ','RO','HU','DK',
-  'FI','SK','HR','SI','LT','LV','EE','BG','IE','CY','IS','CH','US','AU','NZ'
+  'FI','SK','HR','SI','LT','LV','EE','BG','IE','CY','MT','LU','NO','IS','LI','CH','US','AU','NZ'
 ]);
 
 const resolveCountryIso = (val) => {
@@ -324,6 +330,14 @@ const getCountryFromTemuOrder = (rawItem, addrMapItem = null) => {
   
   const isoFromCountry = resolveCountryIso(rawCountry);
   if (isoFromCountry) return isoFromCountry;
+
+  // 1b. Check unambiguous international phone prefixes & Cyprus prefix (prevents Cyprus PO-052/+357 falling back to RO via siteId 117)
+  const phoneStr = String(addr.mobile || addr.phone || addr.phoneNumber || parentMap.mobile || '').trim();
+  const orderSnEarly = parentMap.parentOrderSn || parentMap.parent_order_sn || firstOrder.orderSn || firstOrder.order_sn || '';
+  if (phoneStr.startsWith('+357') || orderSnEarly.startsWith('PO-052-')) return 'CY';
+  if (phoneStr.startsWith('+356')) return 'MT';
+  if (phoneStr.startsWith('+352')) return 'LU';
+  if (phoneStr.startsWith('+354')) return 'IS';
 
   // 2. Check siteId mapping
   const siteId = parentMap.siteId || parentMap.site_id || firstOrder.siteId;
@@ -947,7 +961,14 @@ const syncUserTemuOrders = async (user) => {
           const resolvedEmail = addrData.mail || addrData.email || addrData.buyerEmail;
 
           const rawCountryName = addrData.regionName1 || addrData.country || addrData.countryCode;
-          const resolvedCountry = resolveCountryIso(rawCountryName) || mapped.country;
+          const phoneForCountry = String(resolvedPhone || '').trim();
+          const resolvedCountry =
+            resolveCountryIso(rawCountryName) ||
+            (phoneForCountry.startsWith('+357') || orderNum.startsWith('PO-052-') ? 'CY' : null) ||
+            (phoneForCountry.startsWith('+356') ? 'MT' : null) ||
+            (phoneForCountry.startsWith('+352') ? 'LU' : null) ||
+            (phoneForCountry.startsWith('+354') ? 'IS' : null) ||
+            mapped.country;
 
           if (resolvedName && resolvedName !== 'NOT_FOUND') {
             mapped.name = resolvedName;
