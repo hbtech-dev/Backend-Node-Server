@@ -309,6 +309,14 @@ exports.createShipment = catchAsync(async (req, res, next) => {
     });
   }
 
+  // Auto-sync shipped status & tracking to Ederland store if this is an Ederland retail order
+  const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+  if (isEderlandOrder(order)) {
+    syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: 'DHL Express' }).catch(err => {
+      console.error('⚠️ Background Ederland fulfillment sync failed:', err.message);
+    });
+  }
+
   res.status(200).json({
     status: 'success',
     message: `DHL shipment processed successfully! Tracking: ${dhlResult.trackingNumber}`,
@@ -404,6 +412,14 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
         const { uploadTrackingToTemu } = require('../services/temuSync.service');
         uploadTrackingToTemu(user, order).catch(err => {
           console.error('⚠️ Background Temu tracking upload (bulk DHL) failed:', err.message);
+        });
+      }
+
+      // Auto-sync shipped status & tracking to Ederland store if this is an Ederland retail order
+      const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+      if (isEderlandOrder(order)) {
+        syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: 'DHL Express' }).catch(err => {
+          console.error('⚠️ Background Ederland fulfillment sync (bulk DHL) failed:', err.message);
         });
       }
     }
@@ -544,6 +560,13 @@ exports.markPrinted = catchAsync(async (req, res, next) => {
         if (isEbay) {
           uploadTrackingToEbay(user, order).catch(err => {
             console.error('⚠️ Background eBay tracking upload (markPrinted) failed:', err.message);
+          });
+        }
+
+        const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+        if (isEderlandOrder(order) && !order.trackingUploadedToEderland && order.tracking) {
+          syncFulfillmentToEderland(user, order, { status: 'shipped' }).catch(err => {
+            console.error('⚠️ Background Ederland fulfillment sync (markPrinted) failed:', err.message);
           });
         }
       }

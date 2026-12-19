@@ -336,6 +336,17 @@ exports.createShipment = catchAsync(async (req, res, next) => {
     });
   }
 
+  // Auto-sync shipped status & tracking to Ederland store if this is an Ederland retail order
+  const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+  if (isEderlandOrder(order)) {
+    const ederlandCarrier = isDhlFallback
+      ? 'DHL Express'
+      : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
+    syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: ederlandCarrier }).catch(err => {
+      console.error('⚠️ Background Ederland fulfillment sync (Packeta) failed:', err.message);
+    });
+  }
+
   res.status(200).json({
     status: 'success',
     message: isDhlFallback
@@ -443,6 +454,13 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
       if (isTemu) {
         const { uploadTrackingToTemu } = require('../services/temuSync.service');
         uploadTrackingToTemu(user, order).catch(() => {});
+      }
+      const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+      if (isEderlandOrder(order)) {
+        const ederlandCarrier = isDhlFallback
+          ? 'DHL Express'
+          : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
+        syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: ederlandCarrier }).catch(() => {});
       }
     } catch (err) {
       errors.push({ id, message: err.message });

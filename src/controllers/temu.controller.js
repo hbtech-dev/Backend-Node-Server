@@ -791,7 +791,7 @@ exports.getUserTemuOrders = catchAsync(async (req, res, next) => {
     // automatically backfill their real tracking number from Temu's shipment API (capped at 10 per page load for speed)
     if (filter.status === 'printed' && Array.isArray(orders) && orders.length > 0) {
       const missingTrackingOrders = orders
-        .filter(o => (!o.tracking || !String(o.tracking).trim()) && !o.dhlShipmentId && !o.packetaBarcode && o.orderNum)
+        .filter(o => (!o.tracking || !String(o.tracking).trim()) && !o.dhlShipmentId && !o.packetaBarcode && o.orderNum && String(o.source || '').toLowerCase() !== 'ederland')
         .slice(0, 10);
 
       if (missingTrackingOrders.length > 0) {
@@ -2550,6 +2550,10 @@ exports.syncActivityCarriers = catchAsync(async (req, res) => {
         updateData.isDispatched = true;
         if (!ord.dispatchedAt) updateData.dispatchedAt = pStatus.dateTime ? new Date(pStatus.dateTime) : new Date();
         packetaDelivered++;
+        const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+        if (isEderlandOrder(ord) && ord.carrierStatusCode !== '7') {
+          syncFulfillmentToEderland(user, ord, { status: 'delivered' }).catch(() => {});
+        }
       } else if (pStatus.isDispatched) {
         updateData.isDispatched = true;
         if (!ord.dispatchedAt) updateData.dispatchedAt = pStatus.dateTime ? new Date(pStatus.dateTime) : new Date();
@@ -2708,6 +2712,7 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
           deliveryStatus = codeMap[pStatus.statusCode] || pStatus.codeText || 'In Transit';
         }
 
+        const prevCarrierStatusCode = order.carrierStatusCode;
         order.carrierStatusCode = pStatus.statusCode;
         order.carrierStatus = deliveryStatus;
         order.carrierStatusText = statusDetail;
@@ -2717,6 +2722,12 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
           order.dispatchedAt = new Date();
         }
         await order.save().catch(() => {});
+        if (pStatus.statusCode === '7' && prevCarrierStatusCode !== '7') {
+          const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+          if (isEderlandOrder(order)) {
+            syncFulfillmentToEderland(user, order, { status: 'delivered' }).catch(() => {});
+          }
+        }
       }
     } catch (_) {}
   }
@@ -2751,6 +2762,7 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
             else if (sc === 'failure') deliveryStatus = 'Delivery Exception';
             else deliveryStatus = st.status || 'In Transit';
 
+            const prevCarrierStatus = order.carrierStatus;
             order.carrierStatusCode = statusCode;
             order.carrierStatus = deliveryStatus;
             order.carrierStatusText = statusDetail;
@@ -2760,6 +2772,12 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
               if (!order.dispatchedAt) order.dispatchedAt = new Date(st.timestamp || Date.now());
             }
             await order.save().catch(() => {});
+            if (sc === 'delivered' && prevCarrierStatus !== 'Delivered') {
+              const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+              if (isEderlandOrder(order)) {
+                syncFulfillmentToEderland(user, order, { status: 'delivered', shippingCarrier: 'DHL Express' }).catch(() => {});
+              }
+            }
           }
         }
       }

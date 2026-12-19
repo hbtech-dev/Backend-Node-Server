@@ -156,6 +156,22 @@ const temuOrderSchema = new mongoose.Schema(
       type: Date,
       default: null
     },
+    ederlandOrderId: {
+      type: String,
+      default: ''
+    },
+    trackingUploadedToEderland: {
+      type: Boolean,
+      default: false
+    },
+    trackingUploadedToEderlandAt: {
+      type: Date,
+      default: null
+    },
+    ederlandSyncError: {
+      type: String,
+      default: ''
+    },
     manuallyRevertedToOpen: {
       type: Boolean,
       default: false

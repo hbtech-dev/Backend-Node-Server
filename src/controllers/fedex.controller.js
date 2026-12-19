@@ -170,6 +170,13 @@ exports.createShipment = catchAsync(async (req, res, next) => {
         console.error('⚠️ Background Temu tracking upload (FedEx) failed:', err.message);
       });
     }
+
+    const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+    if (isEderlandOrder(order)) {
+      syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: 'FedEx' }).catch(err => {
+        console.error('⚠️ Background Ederland fulfillment sync (FedEx) failed:', err.message);
+      });
+    }
   }
 
   res.status(200).json({
@@ -230,6 +237,13 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
           const { uploadTrackingToTemu } = require('../services/temuSync.service');
           uploadTrackingToTemu(user, order).catch(err => {
             console.error('⚠️ Background Temu tracking upload (bulk FedEx) failed:', err.message);
+          });
+        }
+
+        const { isEderlandOrder, syncFulfillmentToEderland } = require('../services/ederland.service');
+        if (isEderlandOrder(order)) {
+          syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: 'FedEx' }).catch(err => {
+            console.error('⚠️ Background Ederland fulfillment sync (bulk FedEx) failed:', err.message);
           });
         }
       }

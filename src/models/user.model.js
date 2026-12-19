@@ -219,6 +219,13 @@ const userSchema = new mongoose.Schema(
       serviceType: { type: String, default: 'INTERNATIONAL_PRIORITY' },
       lastTestedAt: { type: Date, default: null }
     },
+    ederlandIntegration: {
+      isConnected: { type: Boolean, default: false },
+      storeUrl: { type: String, default: 'https://www.ederland.de' },
+      apiKey: { type: String, default: '' },
+      storeName: { type: String, default: 'Ederland Store' },
+      lastSyncedAt: { type: Date, default: null }
+    },
     settings: {
       standardValues: {
         defWeight: { type: String, default: '0.1' },
