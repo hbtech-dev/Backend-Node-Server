@@ -9,6 +9,8 @@ connectDB().then(() => {
   temuSyncService.startTemuBackgroundSync();
   const temuReturnBotService = require('./services/temuReturnBot.service');
   temuReturnBotService.startBackgroundBot();
+  const euComplianceService = require('./services/euCompliance.service');
+  euComplianceService.startEuComplianceBackgroundMonitor();
 });
 
 const PORT = config.port || 3000;

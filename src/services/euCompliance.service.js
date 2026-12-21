@@ -735,6 +735,40 @@ async function generateDailyReport(userId, triggerType = 'manual', dateStrInput 
   return report;
 }
 
+/**
+ * Lightweight background monitor: checks connected users' EU listings every 30 minutes
+ * and refreshes today's Daily Report automatically (triggering instant notifications
+ * if any listing transitions to Suspended, Rejected, or Inactive).
+ */
+let euMonitorStarted = false;
+function startEuComplianceBackgroundMonitor() {
+  if (euMonitorStarted) return;
+  euMonitorStarted = true;
+
+  const runSweep = async () => {
+    try {
+      const User = require('../models/user.model');
+      const users = await User.find({
+        $or: [
+          { 'temuIntegration.isConnected': true },
+          { 'temuIntegrations.isConnected': true }
+        ]
+      });
+      for (const u of users) {
+        await syncUserEuListings(u).catch((err) => {
+          console.warn(`⚠️ [EU Compliance Monitor] Sync failed for ${u.email}:`, err.message);
+        });
+      }
+    } catch (err) {
+      console.warn('⚠️ [EU Compliance Monitor] Sweep error:', err.message);
+    }
+  };
+
+  // Run first background check 3 minutes after boot, then every 30 minutes
+  setTimeout(runSweep, 3 * 60 * 1000);
+  setInterval(runSweep, 30 * 60 * 1000);
+}
+
 module.exports = {
   EU_MARKETPLACES,
   ALERT_TRIGGER_STATUSES,
@@ -743,5 +777,6 @@ module.exports = {
   triggerListingAlert,
   upsertEuListing,
   syncUserEuListings,
-  generateDailyReport
+  generateDailyReport,
+  startEuComplianceBackgroundMonitor
 };
