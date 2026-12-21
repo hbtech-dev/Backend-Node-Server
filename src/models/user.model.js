@@ -161,6 +161,15 @@ const userSchema = new mongoose.Schema(
           sellerId: { type: String, default: '' },
           shopName: { type: String, default: '' },
           region: { type: String, default: '' },
+          countryName: { type: String, default: '' },
+          siteId: { type: Number, default: 0 },
+          connectionStatus: {
+            type: String,
+            enum: ['connected', 'issue', 'disconnected'],
+            default: 'connected'
+          },
+          lastError: { type: String, default: '' },
+          lastCheckedAt: { type: Date, default: null },
           lastSyncedAt: { type: Date, default: null }
         }
       ],

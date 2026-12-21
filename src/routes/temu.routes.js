@@ -16,6 +16,8 @@ router.get('/callback', temuController.handleTemuOAuthCallback);       // Alias 
 
 // Authenticated User Temu Store & Order Routes
 router.get('/status', auth, temuController.getTemuStatus);
+router.post('/check-shops-health', auth, temuController.checkTemuShopsHealth);
+router.patch('/shops/:shopId', auth, temuController.updateTemuShopMeta);
 router.get('/carriers', auth, temuController.getTemuCarriers);
 router.post('/test-api', auth, temuController.testTemuApi);
 router.post('/connect', auth, temuController.connectTemu);

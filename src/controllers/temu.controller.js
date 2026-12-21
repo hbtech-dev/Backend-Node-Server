@@ -172,14 +172,334 @@ exports.getTemuCarriers = catchAsync(async (req, res, next) => {
   });
 });
 
+const TEMU_COUNTRY_META = {
+  DE: { name: 'Germany', flag: '🇩🇪' },
+  FR: { name: 'France', flag: '🇫🇷' },
+  IT: { name: 'Italy', flag: '🇮🇹' },
+  ES: { name: 'Spain', flag: '🇪🇸' },
+  NL: { name: 'Netherlands', flag: '🇳🇱' },
+  PL: { name: 'Poland', flag: '🇵🇱' },
+  AT: { name: 'Austria', flag: '🇦🇹' },
+  BE: { name: 'Belgium', flag: '🇧🇪' },
+  SE: { name: 'Sweden', flag: '🇸🇪' },
+  DK: { name: 'Denmark', flag: '🇩🇰' },
+  FI: { name: 'Finland', flag: '🇫🇮' },
+  IE: { name: 'Ireland', flag: '🇮🇪' },
+  PT: { name: 'Portugal', flag: '🇵🇹' },
+  GR: { name: 'Greece', flag: '🇬🇷' },
+  CZ: { name: 'Czechia', flag: '🇨🇿' },
+  SK: { name: 'Slovakia', flag: '🇸🇰' },
+  HU: { name: 'Hungary', flag: '🇭🇺' },
+  RO: { name: 'Romania', flag: '🇷🇴' },
+  BG: { name: 'Bulgaria', flag: '🇧🇬' },
+  HR: { name: 'Croatia', flag: '🇭🇷' },
+  SI: { name: 'Slovenia', flag: '🇸🇮' },
+  EE: { name: 'Estonia', flag: '🇪🇪' },
+  LV: { name: 'Latvia', flag: '🇱🇻' },
+  LT: { name: 'Lithuania', flag: '🇱🇹' },
+  LU: { name: 'Luxembourg', flag: '🇱🇺' },
+  CY: { name: 'Cyprus', flag: '🇨🇾' },
+  MT: { name: 'Malta', flag: '🇲🇹' },
+  GB: { name: 'United Kingdom', flag: '🇬🇧' },
+  CH: { name: 'Switzerland', flag: '🇨🇭' },
+  NO: { name: 'Norway', flag: '🇳🇴' },
+  US: { name: 'United States', flag: '🇺🇸' }
+};
+
+function computeShopStatusInfo(store) {
+  if (!store || !store.isConnected || !store.accessToken) {
+    return { status: 'disconnected', reason: store?.lastError || 'Missing access token or disconnected' };
+  }
+  if (store.connectionStatus === 'disconnected') {
+    return { status: 'disconnected', reason: store.lastError || 'Disconnected' };
+  }
+  if (store.connectionStatus === 'issue' || (store.lastError && String(store.lastError).trim())) {
+    return { status: 'issue', reason: store.lastError || 'Connection or token issue detected' };
+  }
+  return { status: 'connected', reason: '' };
+}
+
+function buildShopsSummary(integrations = []) {
+  const summary = { total: integrations.length, connected: 0, issues: 0, disconnected: 0, countriesDetected: 0 };
+  const countrySet = new Set();
+  for (const s of integrations) {
+    const info = computeShopStatusInfo(s);
+    if (info.status === 'connected') summary.connected++;
+    else if (info.status === 'issue') summary.issues++;
+    else summary.disconnected++;
+    if (s.region) countrySet.add(String(s.region).toUpperCase());
+  }
+  summary.countriesDetected = countrySet.size;
+  return summary;
+}
+
+async function detectMissingShopRegionsFromHistory(user) {
+  const integrations = user?.temuIntegrations || [];
+  const missing = integrations.filter((s) => !s.region);
+  if (missing.length === 0) return false;
+
+  try {
+    const Notification = require('../models/notification.model');
+    const notifs = await Notification.find(
+      { user: user._id, message: /on store /i },
+      { message: 1 }
+    ).lean();
+
+    const votes = {};
+    for (const n of notifs) {
+      const m = String(n.message || '').match(/\(([A-Z]{2})\).*on store ([^\s.]+)/i);
+      if (!m) continue;
+      const cc = m[1].toUpperCase();
+      const shop = m[2].trim();
+      if (!TEMU_COUNTRY_META[cc]) continue;
+      votes[shop] = votes[shop] || {};
+      votes[shop][cc] = (votes[shop][cc] || 0) + 1;
+    }
+
+    let changed = false;
+    for (const store of integrations) {
+      if (store.region) continue;
+      const shopKey = String(store.shopName || '').trim();
+      const storeVotes = votes[shopKey];
+      if (!storeVotes) continue;
+      const topEntry = Object.entries(storeVotes).sort((a, b) => b[1] - a[1])[0];
+      if (topEntry && topEntry[0]) {
+        const cc = topEntry[0];
+        store.region = cc;
+        store.countryName = TEMU_COUNTRY_META[cc]?.name || cc;
+        changed = true;
+      }
+    }
+    return changed;
+  } catch (_) {
+    return false;
+  }
+}
+
+function formatTemuIntegrationForClient(store) {
+  const obj = typeof store.toObject === 'function' ? store.toObject() : { ...store };
+  const cc = String(obj.region || '').toUpperCase().trim();
+  const meta = TEMU_COUNTRY_META[cc] || null;
+  const health = computeShopStatusInfo(obj);
+  return {
+    ...obj,
+    region: cc,
+    countryName: obj.countryName || meta?.name || '',
+    countryFlag: meta?.flag || '🌐',
+    connectionStatus: health.status,
+    lastError: health.reason
+  };
+}
+
 exports.getTemuStatus = catchAsync(async (req, res, next) => {
   const mongoose = require('mongoose');
   const user = (mongoose.connection.readyState === 1 ? await User.findById(req.user.id) : null) || req.user;
+
+  if (mongoose.connection.readyState === 1 && user && Array.isArray(user.temuIntegrations) && user.temuIntegrations.length > 0) {
+    const changed = await detectMissingShopRegionsFromHistory(user);
+    if (changed && typeof user.save === 'function') {
+      await user.save().catch(() => {});
+    }
+  }
+
+  const formattedShops = (user.temuIntegrations || []).map(formatTemuIntegrationForClient);
+  const summary = buildShopsSummary(formattedShops);
+
   res.status(200).json({
     status: 'success',
     data: {
       temuIntegration: user.temuIntegration || { isConnected: false, shopName: '' },
-      temuIntegrations: user.temuIntegrations || []
+      temuIntegrations: formattedShops,
+      summary
+    }
+  });
+});
+
+/**
+ * POST /api/v1/temu/check-shops-health
+ * Verifies live token/API health across all connected Temu shops, auto-detects each shop's
+ * country/region via Temu API + history, and logs alerts for any disconnected or failing shop.
+ */
+exports.checkTemuShopsHealth = catchAsync(async (req, res) => {
+  const crypto = require('crypto');
+  const httpFetch = require('../utils/httpHelper');
+  const Notification = require('../models/notification.model');
+  const { TEMU_SITE_ID_TO_COUNTRY } = require('../services/temuSync.service');
+
+  const user = await User.findById(req.user.id);
+  const integrations = user.temuIntegrations || [];
+
+  // First fill any missing regions from order notification history
+  await detectMissingShopRegionsFromHistory(user);
+
+  const routerUrl = process.env.TEMU_ROUTER_URL || 'https://openapi-b-eu.temu.com/openapi/router';
+
+  const probeShop = async (store) => {
+    const prevStatus = computeShopStatusInfo(store).status;
+    if (!store.isConnected || !store.accessToken || !store.appKey || !store.appSecret) {
+      store.connectionStatus = 'disconnected';
+      store.lastError = 'Missing credentials or access token';
+      store.lastCheckedAt = new Date();
+      return { shopName: store.shopName, prevStatus, newStatus: 'disconnected' };
+    }
+
+    const callRaw = async (type, extra = {}) => {
+      const payload = {
+        app_key: store.appKey,
+        access_token: store.accessToken,
+        timestamp: Math.floor(Date.now() / 1000).toString(),
+        type,
+        ...extra
+      };
+      const sortedKeys = Object.keys(payload).sort();
+      const signStr = store.appSecret + sortedKeys.map((k) => `${k}${payload[k]}`).join('') + store.appSecret;
+      const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
+      const r = await httpFetch(routerUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, sign }),
+        timeout: 8000
+      });
+      if (!r || !r.ok) return { _httpError: `HTTP ${r ? r.status : 'TIMEOUT'}` };
+      return r.json().catch(() => ({ _httpError: 'Invalid JSON response' }));
+    };
+
+    try {
+      const tokenInfo = await callRaw('bg.open.accesstoken.info.get');
+      const isTokenOk = tokenInfo && !tokenInfo._httpError && (tokenInfo.success === true || tokenInfo.errorCode === 1000000 || tokenInfo.errorCode === 0);
+
+      // Extract siteId / region if returned by Temu token info
+      const resObj = tokenInfo?.result || tokenInfo?.response || {};
+      const detectedSiteId = Number(resObj.siteId || resObj.site_id || (Array.isArray(resObj.siteIdList) ? resObj.siteIdList[0] : 0) || 0);
+      if (detectedSiteId && TEMU_SITE_ID_TO_COUNTRY[detectedSiteId]) {
+        const cc = TEMU_SITE_ID_TO_COUNTRY[detectedSiteId];
+        store.siteId = detectedSiteId;
+        store.region = cc;
+        store.countryName = TEMU_COUNTRY_META[cc]?.name || cc;
+      }
+
+      if (isTokenOk) {
+        store.connectionStatus = 'connected';
+        store.lastError = '';
+        store.lastCheckedAt = new Date();
+        return { shopName: store.shopName, prevStatus, newStatus: 'connected' };
+      }
+
+      // Check auth/token expiration errors specifically
+      const errCode = Number(tokenInfo?.errorCode || 0);
+      const errMsg = String(tokenInfo?.errorMsg || tokenInfo?._httpError || '').trim();
+      const isAuthFailure =
+        [3000004, 3000005, 3000014, 3000015, 3000016, 4000001, 4000002, 5000001].includes(errCode) ||
+        /token|auth|expired|invalid.*access|revoked|unauthorized/i.test(errMsg);
+
+      if (isAuthFailure) {
+        store.connectionStatus = 'issue';
+        store.lastError = errMsg || `Token error (code ${errCode})`;
+        store.lastCheckedAt = new Date();
+        return { shopName: store.shopName, prevStatus, newStatus: 'issue', error: store.lastError };
+      }
+
+      // Fallback probe via bg.order.list.v2.get
+      const orderProbe = await callRaw('bg.order.list.v2.get', { pageNumber: 1, pageSize: 1 });
+      const isOrderOk = orderProbe && !orderProbe._httpError && (orderProbe.success === true || orderProbe.errorCode === 1000000 || orderProbe.errorCode === 0);
+      if (isOrderOk) {
+        const firstOrd = orderProbe?.result?.pageItems?.[0];
+        const ordSite = Number(firstOrd?.parentOrderMap?.siteId || 0);
+        if (ordSite && TEMU_SITE_ID_TO_COUNTRY[ordSite] && !store.region) {
+          const cc = TEMU_SITE_ID_TO_COUNTRY[ordSite];
+          store.siteId = ordSite;
+          store.region = cc;
+          store.countryName = TEMU_COUNTRY_META[cc]?.name || cc;
+        }
+        store.connectionStatus = 'connected';
+        store.lastError = '';
+        store.lastCheckedAt = new Date();
+        return { shopName: store.shopName, prevStatus, newStatus: 'connected' };
+      }
+
+      store.connectionStatus = 'issue';
+      store.lastError = String(orderProbe?.errorMsg || errMsg || 'API verification failed');
+      store.lastCheckedAt = new Date();
+      return { shopName: store.shopName, prevStatus, newStatus: 'issue', error: store.lastError };
+    } catch (err) {
+      store.connectionStatus = 'issue';
+      store.lastError = err.message || 'Connection check failed';
+      store.lastCheckedAt = new Date();
+      return { shopName: store.shopName, prevStatus, newStatus: 'issue', error: store.lastError };
+    }
+  };
+
+  // Run checks in parallel batches of 6
+  const newlyBroken = [];
+  for (let i = 0; i < integrations.length; i += 6) {
+    const batch = integrations.slice(i, i + 6);
+    const results = await Promise.all(batch.map(probeShop));
+    for (const r of results) {
+      if (r.newStatus !== 'connected' && r.prevStatus === 'connected') {
+        newlyBroken.push(r);
+      }
+    }
+  }
+
+  await user.save();
+
+  if (newlyBroken.length > 0) {
+    await Notification.create({
+      user: user._id,
+      title: `⚠️ ${newlyBroken.length} Temu Shop(s) Need Reconnection`,
+      message: `Issue detected on: ${newlyBroken.map((b) => `${b.shopName} (${b.error || b.newStatus})`).slice(0, 5).join(', ')}.`,
+      type: 'warning'
+    }).catch(() => {});
+  }
+
+  const formattedShops = integrations.map(formatTemuIntegrationForClient);
+  const summary = buildShopsSummary(formattedShops);
+
+  res.status(200).json({
+    status: 'success',
+    message: `Checked ${summary.total} Temu shop(s): ${summary.connected} connected, ${summary.issues} issue(s), ${summary.disconnected} disconnected.`,
+    data: {
+      temuIntegrations: formattedShops,
+      summary
+    }
+  });
+});
+
+/**
+ * PATCH /api/v1/temu/shops/:shopId
+ * Update a Temu shop's country/region label manually in Settings.
+ */
+exports.updateTemuShopMeta = catchAsync(async (req, res, next) => {
+  const user = await User.findById(req.user.id);
+  const { shopId } = req.params;
+  const { region, shopName } = req.body || {};
+
+  const store = (user.temuIntegrations || []).find(
+    (s) => String(s._id) === String(shopId) || String(s.shopName) === String(shopId) || String(s.sellerId) === String(shopId)
+  );
+  if (!store) {
+    return next(new AppError('Temu shop not found.', 404));
+  }
+
+  if (region !== undefined) {
+    const cc = String(region || '').toUpperCase().trim();
+    store.region = cc;
+    store.countryName = TEMU_COUNTRY_META[cc]?.name || cc;
+  }
+  if (shopName !== undefined && String(shopName).trim()) {
+    store.shopName = String(shopName).trim();
+  }
+
+  await user.save();
+  const formattedShops = (user.temuIntegrations || []).map(formatTemuIntegrationForClient);
+  const summary = buildShopsSummary(formattedShops);
+
+  res.status(200).json({
+    status: 'success',
+    message: `Updated shop ${store.shopName}${store.countryName ? ` (${store.countryName})` : ''}.`,
+    data: {
+      temuIntegrations: formattedShops,
+      summary
     }
   });
 });
