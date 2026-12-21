@@ -2,10 +2,10 @@ const nodemailer = require('nodemailer');
 
 // Initialize Nodemailer Transporter
 const createTransporter = () => {
-  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-  const port = parseInt(process.env.SMTP_PORT || '587', 10);
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
+  const host = (process.env.SMTP_HOST || 'smtp.hostinger.com').trim();
+  const port = parseInt((process.env.SMTP_PORT || '465').trim(), 10);
+  const user = (process.env.SMTP_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || '').trim();
 
   if (!user || !pass || pass === 'YOUR_SMTP_APP_PASSWORD_HERE') {
     return null; // Return null if SMTP not configured yet
@@ -28,7 +28,7 @@ const createTransporter = () => {
 async function sendEmail({ to, subject, html, text }) {
   try {
     const transporter = createTransporter();
-    const from = process.env.EMAIL_FROM || 'Eder App <support@ederapp.de>';
+    const from = (process.env.EMAIL_FROM || 'Eder App <kontakt@ederapp.de>').trim();
 
     if (!transporter) {
       console.log(`ℹ️ [Email Simulation] To: ${to} | Subject: "${subject}"`);
