@@ -2536,14 +2536,20 @@ exports.syncActivityCarriers = catchAsync(async (req, res) => {
       const normalizedStatus = (pStatus.isReturning && !['7', '10', '11'].includes(pStatus.statusCode))
         ? 'Returning to Sender'
         : (packetaCodeMap[pStatus.statusCode] || pStatus.codeText || 'In Transit');
-      const isEstonia = String(ord.country || '').toUpperCase() === 'EE';
-      const extCode = pStatus.externalTrackingCode || (pStatus.statusText && (pStatus.statusText.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] || '')) || ord.externalTrackingCode || '';
+      const ordCountryUpper = String(ord.country || '').toUpperCase();
+      const isEstonia = ordCountryUpper === 'EE';
+      const isSpain = ordCountryUpper === 'ES';
+      const extCode = pStatus.externalTrackingCode || (pStatus.statusText && (
+        pStatus.statusText.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] ||
+        pStatus.statusText.match(/Tracking number:\s*([A-Z0-9]{10,25})/i)?.[1] ||
+        ''
+      )) || ord.externalTrackingCode || '';
       const updateData = {
         carrierStatusCode: pStatus.statusCode,
         carrierStatus: normalizedStatus,
         carrierStatusText: pStatus.statusText,
         carrierStatusCheckedAt: new Date(),
-        temuCourierName: (isEstonia && extCode) ? 'Omniva' : 'Packeta',
+        temuCourierName: (isEstonia && extCode) ? 'Omniva' : ((isSpain && extCode) ? 'Correos' : 'Packeta'),
         ...(extCode ? { externalTrackingCode: extCode } : {})
       };
       if (pStatus.statusCode === '7') {
@@ -2717,6 +2723,20 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
         order.carrierStatus = deliveryStatus;
         order.carrierStatusText = statusDetail;
         order.carrierStatusCheckedAt = new Date();
+        const ordCountry = String(order.country || '').toUpperCase();
+        const detectedExt = externalTracking || (statusDetail && (
+          statusDetail.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] ||
+          statusDetail.match(/Tracking number:\s*([A-Z0-9]{10,25})/i)?.[1] ||
+          ''
+        )) || '';
+        if (detectedExt && !order.externalTrackingCode) {
+          order.externalTrackingCode = detectedExt.trim();
+        }
+        if (ordCountry === 'ES' && (order.externalTrackingCode || detectedExt)) {
+          order.temuCourierName = 'Correos';
+        } else if (ordCountry === 'EE' && (order.externalTrackingCode || detectedExt)) {
+          order.temuCourierName = 'Omniva';
+        }
         if (pStatus.isDispatched && !order.isDispatched) {
           order.isDispatched = true;
           order.dispatchedAt = new Date();

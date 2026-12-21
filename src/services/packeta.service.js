@@ -23,7 +23,7 @@ const DEFAULT_CARRIERS_BY_COUNTRY = {
   AT: { id: 6830, name: "AT DPD HD", code: "dpd_at", phonePrefix: "+43", temuCourier: "Packeta" },
   DE: { id: 13613, name: "DE Home Delivery HD", code: "packeta_de", phonePrefix: "+49", temuCourier: "Packeta" },
   IT: { id: 9103, name: "IT Bartolini Home", code: "bartolini", phonePrefix: "+39", temuCourier: "Packeta" },
-  ES: { id: 4638, name: "ES Correos HD", code: "correos", phonePrefix: "+34", temuCourier: "Packeta" },
+  ES: { id: 4638, name: "ES Correos HD", code: "correos", phonePrefix: "+34", temuCourier: "Correos" },
   FR: { id: 4309, name: "FR Colissimo HD", code: "colissimo", phonePrefix: "+33", temuCourier: "Packeta" },
   NL: { id: 8000, name: "NL DHL HD", code: "dhl_nl", phonePrefix: "+31", temuCourier: "Packeta" },
   BE: { id: 7909, name: "BE Belgická pošta HD", code: "bpost", phonePrefix: "+32", temuCourier: "Packeta" },
@@ -214,9 +214,9 @@ async function createPacket({ order, user, carrierId, weight, senderLabel }) {
     const barcode = barcodeMatch ? barcodeMatch[1] : ('Z' + packetId);
     const barcodeText = barcodeTextMatch ? barcodeTextMatch[1] : barcode;
 
-    // For Estonia (EE), fetch the assigned Omniva external courier tracking number (CC...EE) immediately for Temu
+    // For Estonia (EE -> Omniva CC...EE) and Spain (ES -> Correos), fetch the assigned external courier tracking number immediately for Temu
     let externalTrackingCode = '';
-    if (country === 'EE' && packetId) {
+    if ((country === 'EE' || country === 'ES') && packetId) {
       try {
         const ext = await getPacketCourierNumber(packetId, user, true);
         if (ext && ext.courierNumber) {
@@ -234,7 +234,11 @@ async function createPacket({ order, user, carrierId, weight, senderLabel }) {
       externalTrackingCode,
       carrierId: finalCarrierId,
       carrierName,
-      temuCourier: (country === 'EE' && externalTrackingCode) ? 'Omniva' : (carrierConfig.temuCourier || carrierName),
+      temuCourier: (country === 'EE' && externalTrackingCode)
+        ? 'Omniva'
+        : (country === 'ES' && externalTrackingCode)
+          ? 'Correos'
+          : (carrierConfig.temuCourier || carrierName),
       country,
       trackingUrl: `https://tracking.packeta.com/en/?id=${barcode}`
     };
@@ -475,16 +479,23 @@ async function getPacketCourierNumber(packetId, user, retryOnce = false) {
     }
     if (found) return found;
 
-    // Fallback: inspect packetStatus for externalTrackingCode or CC...EE text
+    // Fallback: inspect packetStatus for externalTrackingCode, Omniva CC...EE, or "Tracking number: ..." text (e.g. ES Correos)
     const pStatus = await getPacketStatus(cleanId, user);
     if (pStatus && pStatus.success) {
-      const ext = pStatus.externalTrackingCode || (pStatus.statusText && (pStatus.statusText.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] || '')) || '';
+      const ext =
+        pStatus.externalTrackingCode ||
+        (pStatus.statusText && (
+          pStatus.statusText.match(/\b(CC[A-Z0-9]+EE)\b/i)?.[1] ||
+          pStatus.statusText.match(/Tracking number:\s*([A-Z0-9]{10,25})/i)?.[1] ||
+          ''
+        )) ||
+        '';
       if (ext) {
         return {
           success: true,
           courierNumber: ext.trim(),
           carrierId: '',
-          carrierName: pStatus.carrierName || 'EE Omniva HD'
+          carrierName: pStatus.carrierName || 'Local Carrier'
         };
       }
     }

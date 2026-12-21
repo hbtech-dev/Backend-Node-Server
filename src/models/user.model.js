@@ -126,6 +126,7 @@ const userSchema = new mongoose.Schema(
         'issues',
         'trash',
         'routing',
+        'eu-compliance',
         'inventory',
         'credit',
         'invoices',

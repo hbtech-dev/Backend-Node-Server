@@ -12,6 +12,7 @@ const fedexRoutes = require('./fedex.routes');
 const packetaRoutes = require('./packeta.routes');
 const inventoryRoutes = require('./inventory.routes');
 const ederlandRoutes = require('./ederland.routes');
+const euComplianceRoutes = require('./euCompliance.routes');
 
 const router = express.Router();
 
@@ -28,5 +29,6 @@ router.use('/dhl', dhlRoutes);
 router.use('/fedex', fedexRoutes);
 router.use('/packeta', packetaRoutes);
 router.use('/ederland', ederlandRoutes);
+router.use('/eu-compliance', euComplianceRoutes);
 
 module.exports = router;

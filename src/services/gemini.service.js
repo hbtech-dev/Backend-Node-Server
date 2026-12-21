@@ -629,6 +629,148 @@ INSTRUCTIONS:
   return fallbackForecast;
 };
 
+/**
+ * Generate EU Supplement & Marketplace Compliance Suggestions for a rejected,
+ * suspended, inactive, or under-review product listing.
+ * Reuses the user's configured Gemini API key (with smart EU EFSA rule-based fallback).
+ */
+const generateComplianceSuggestions = async ({
+  title,
+  description = '',
+  country = 'DE',
+  marketplace = 'Temu',
+  sku = '',
+  productId = '',
+  status = 'rejected',
+  rejectionReason = '',
+  complianceIssues = [],
+  variations = [],
+  apiKey,
+  model = DEFAULT_MODEL
+}) => {
+  const countryUpper = String(country || 'DE').toUpperCase();
+  const issueTexts = (Array.isArray(complianceIssues) ? complianceIssues : [])
+    .filter(i => i && i.status !== 'resolved')
+    .map(i => `[${i.category || 'Compliance'}] ${i.reason || ''}`)
+    .filter(Boolean);
+  const combinedReason = [rejectionReason, ...issueTexts].filter(Boolean).join('; ') || `Listing status is "${status}" on ${marketplace} (${countryUpper})`;
+
+  // Clean, deterministic EU supplement compliance fallback (works even if Gemini key/quota unavailable)
+  const sanitizedTitle = String(title || 'Botanical Supplement')
+    .replace(/\b(cure|cures|heal|heals|treat|treats|prevent|prevents|anti[- ]?cancer|miracle|guaranteed|100% effective|pharma|medical|medicine|pain relief|weight loss|fat burner|detox)\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const fallback = {
+    summary: `Review & update listing metadata for ${countryUpper} (${marketplace}) to comply with EU Food Supplement Directive 2002/46/EC, EFSA Health Claims Regulation (EC) No 1924/2006, and GPSR labeling rules.`,
+    rootCause: combinedReason,
+    suggestedTitle: sanitizedTitle ? `${sanitizedTitle} – Food Supplement` : 'Botanical Food Supplement',
+    suggestedBullets: [
+      'Dietary supplement formulated with carefully selected ingredients; not a substitute for a varied, balanced diet and healthy lifestyle.',
+      'Clear daily serving instructions and ingredient breakdown with % NRV (Nutrient Reference Values) per EU Regulation (EU) No 1169/2011.',
+      'Keep out of reach of young children; do not exceed the recommended daily intake.',
+      'Manufactured under strict quality controls with full EU Responsible Person (GPSR) contact details and batch/best-before traceability.'
+    ],
+    checklist: [
+      `Remove any prohibited disease, cure, treatment, or unauthorized EFSA health claims from title, bullets, and product images for ${countryUpper}.`,
+      `Ensure mandatory food supplement labeling is provided in the local language of ${countryUpper} (product designation "Food Supplement", daily dosage, allergens, % NRV, warnings).`,
+      'Upload EU GPSR Responsible Person details (company name, EU postal address, contact email) and valid EAN/GTIN + batch Certificate of Analysis (COA).',
+      'Verify stock quantity > 0, active pricing, and approved category/pack variation attributes if listing became Inactive.',
+      'Resubmit listing in Seller Center and log the applied correction in Issue History.'
+    ],
+    regulatoryNotes: `EU Food Supplements (Directive 2002/46/EC), Nutrition & Health Claims (Regulation EC 1924/2006), FIC Labeling (Regulation EU 1169/2011), and EU GPSR (Regulation EU 2023/988) apply across all 27 EU marketplaces including ${countryUpper}.`,
+    generatedAt: new Date(),
+    model: 'rule-based-eu-compliance',
+    aiGenerated: false
+  };
+
+  const key = getActiveApiKey(apiKey);
+  if (!key) {
+    return fallback;
+  }
+
+  const varSummary = (Array.isArray(variations) ? variations : [])
+    .slice(0, 6)
+    .map(v => `${v.variationName || 'Standard'} (SKU: ${v.skuCode || v.skuId || '-'}, Stock: ${v.stock ?? 0})`)
+    .join(', ');
+
+  const prompt = `You are a senior European Union e-commerce & dietary supplement compliance specialist (EFSA Regulation EC 1924/2006, Food Supplement Directive 2002/46/EC, EU FIC 1169/2011, EU GPSR 2023/988, and Temu EU Marketplace Policies).
+
+Analyze this flagged product listing and provide concrete, compliant corrections so it can be re-approved on ${marketplace} (${countryUpper}).
+
+LISTING DETAILS:
+- Marketplace: ${marketplace}
+- Target EU Country: ${countryUpper}
+- Product ID: ${productId || 'N/A'}
+- SKU: ${sku || 'N/A'}
+- Current Status: ${status}
+- Current Title: "${title || ''}"
+- Description: "${String(description || '').slice(0, 600)}"
+- Variations: ${varSummary || 'Standard'}
+- Violation / Rejection / Inactivation Reason: "${combinedReason}"
+
+Return ONLY a valid JSON object (no markdown fences, no commentary) with this exact schema:
+{
+  "summary": "2-sentence executive summary of what went wrong and how to fix it",
+  "rootCause": "Concise diagnosis of the compliance or listing policy trigger",
+  "suggestedTitle": "Rewritten compliant product title (no disease/medical claims, clear supplement naming)",
+  "suggestedBullets": ["4 concise compliant bullet points safe for EU marketplaces"],
+  "checklist": ["4 to 6 concrete step-by-step actions to resolve and re-activate the listing"],
+  "regulatoryNotes": "Specific EU/local regulation reference relevant to this product and ${countryUpper}"
+}`;
+
+  const candidateModels = [model, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-3.5-flash-lite', 'gemini-3.5-flash'];
+  const uniqueModels = [...new Set(candidateModels.filter(Boolean))];
+
+  for (const targetModel of uniqueModels) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${key}`;
+    try {
+      const res = await httpFetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.3,
+            maxOutputTokens: 900
+          }
+        }),
+        timeout: 16000
+      });
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+      if (!rawText) continue;
+
+      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) continue;
+
+      const parsed = JSON.parse(jsonMatch[0]);
+      return {
+        summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : fallback.summary,
+        rootCause: typeof parsed.rootCause === 'string' && parsed.rootCause.trim() ? parsed.rootCause.trim() : fallback.rootCause,
+        suggestedTitle: typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle.trim() ? parsed.suggestedTitle.trim() : fallback.suggestedTitle,
+        suggestedBullets: Array.isArray(parsed.suggestedBullets) && parsed.suggestedBullets.length > 0
+          ? parsed.suggestedBullets.slice(0, 6).map(s => String(s).trim()).filter(Boolean)
+          : fallback.suggestedBullets,
+        checklist: Array.isArray(parsed.checklist) && parsed.checklist.length > 0
+          ? parsed.checklist.slice(0, 8).map(s => String(s).trim()).filter(Boolean)
+          : fallback.checklist,
+        regulatoryNotes: typeof parsed.regulatoryNotes === 'string' && parsed.regulatoryNotes.trim() ? parsed.regulatoryNotes.trim() : fallback.regulatoryNotes,
+        generatedAt: new Date(),
+        model: targetModel,
+        aiGenerated: true
+      };
+    } catch (err) {
+      console.warn(`[Gemini Compliance] Model ${targetModel} error:`, err.message);
+    }
+  }
+
+  return fallback;
+};
+
 module.exports = {
   testGeminiConnection,
   generateHumanReturnReply,
@@ -636,5 +778,6 @@ module.exports = {
   generateHumanFulfillmentAppeal,
   generateRandomHumanFulfillmentAppeal,
   generateSalesForecast,
+  generateComplianceSuggestions,
   DEFAULT_MODEL
 };

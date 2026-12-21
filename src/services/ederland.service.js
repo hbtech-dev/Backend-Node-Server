@@ -400,11 +400,12 @@ async function syncFulfillmentToEderland(user, order, options = {}) {
   }
 
   // Determine the best tracking number & carrier name for the customer
-  const isEstoniaOmniva =
-    String(order.country || '').toUpperCase() === 'EE' && Boolean(order.externalTrackingCode);
+  const ordCountryUpper = String(order.country || '').toUpperCase();
+  const isEstoniaOmniva = ordCountryUpper === 'EE' && Boolean(order.externalTrackingCode);
+  const isSpainCorreos = ordCountryUpper === 'ES' && Boolean(order.externalTrackingCode);
   const trackingNumber = String(
     options.trackingNumber ||
-      (isEstoniaOmniva ? order.externalTrackingCode : order.tracking) ||
+      ((isEstoniaOmniva || isSpainCorreos) ? order.externalTrackingCode : order.tracking) ||
       ''
   ).trim();
 
@@ -414,6 +415,8 @@ async function syncFulfillmentToEderland(user, order, options = {}) {
     const courierLower = String(order.temuCourierName || '').toLowerCase();
     if (isEstoniaOmniva || courierLower.includes('omniva')) {
       shippingCarrier = 'Omniva';
+    } else if (isSpainCorreos || courierLower.includes('correos')) {
+      shippingCarrier = 'Correos';
     } else if (
       order.packetaPacketId ||
       order.packetaBarcode ||

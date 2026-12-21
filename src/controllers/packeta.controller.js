@@ -293,9 +293,12 @@ exports.createShipment = catchAsync(async (req, res, next) => {
   if (!isDhlFallback && result.externalTrackingCode) {
     order.externalTrackingCode = result.externalTrackingCode;
   }
+  const ordCountryUpper = String(order.country || '').toUpperCase();
   order.temuCourierName = isDhlFallback
     ? 'DHL'
-    : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
+    : ((ordCountryUpper === 'EE' && result.externalTrackingCode)
+      ? 'Omniva'
+      : ((ordCountryUpper === 'ES' && result.externalTrackingCode) ? 'Correos' : 'Packeta'));
   if (result.dhlShipmentId) order.dhlShipmentId = result.dhlShipmentId;
   if (result.dhlLabelUrl) order.dhlLabelUrl = result.dhlLabelUrl;
   order.shippedAt = new Date();
@@ -341,7 +344,9 @@ exports.createShipment = catchAsync(async (req, res, next) => {
   if (isEderlandOrder(order)) {
     const ederlandCarrier = isDhlFallback
       ? 'DHL Express'
-      : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
+      : ((ordCountryUpper === 'EE' && result.externalTrackingCode)
+        ? 'Omniva'
+        : ((ordCountryUpper === 'ES' && result.externalTrackingCode) ? 'Correos' : 'Packeta'));
     syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: ederlandCarrier }).catch(err => {
       console.error('⚠️ Background Ederland fulfillment sync (Packeta) failed:', err.message);
     });
@@ -434,9 +439,12 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
       if (!isDhlFallback && result.externalTrackingCode) {
         order.externalTrackingCode = result.externalTrackingCode;
       }
+      const bulkCountryUpper = String(order.country || '').toUpperCase();
       order.temuCourierName = isDhlFallback
         ? 'DHL'
-        : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
+        : ((bulkCountryUpper === 'EE' && result.externalTrackingCode)
+          ? 'Omniva'
+          : ((bulkCountryUpper === 'ES' && result.externalTrackingCode) ? 'Correos' : 'Packeta'));
       if (result.dhlShipmentId) order.dhlShipmentId = result.dhlShipmentId;
       if (result.dhlLabelUrl) order.dhlLabelUrl = result.dhlLabelUrl;
       order.shippedAt = new Date();
@@ -459,7 +467,9 @@ exports.bulkCreateShipments = catchAsync(async (req, res, next) => {
       if (isEderlandOrder(order)) {
         const ederlandCarrier = isDhlFallback
           ? 'DHL Express'
-          : ((String(order.country || '').toUpperCase() === 'EE' && result.externalTrackingCode) ? 'Omniva' : 'Packeta');
+          : ((bulkCountryUpper === 'EE' && result.externalTrackingCode)
+            ? 'Omniva'
+            : ((bulkCountryUpper === 'ES' && result.externalTrackingCode) ? 'Correos' : 'Packeta'));
         syncFulfillmentToEderland(user, order, { status: 'shipped', shippingCarrier: ederlandCarrier }).catch(() => {});
       }
     } catch (err) {

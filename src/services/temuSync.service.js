@@ -1381,6 +1381,38 @@ const resolveOmnivaCarrierIds = async (appKey, appSecret, accessToken, countryCo
   return ids;
 };
 
+const resolveCorreosCarrierIds = async (appKey, appSecret, accessToken, countryCode = 'ES') => {
+  const primaryIds = [];
+  const fallbackIds = [];
+  try {
+    const candidates = [];
+    const regionId = ISO_TO_TEMU_REGION_ID[String(countryCode || 'ES').toUpperCase()];
+    if (regionId) {
+      const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId });
+      const regList = regRes?.logisticCompanyList || regRes?.logisticsCompanyList || regRes?.companyList || regRes?.carrierList || regRes?.carrierDTOList || (Array.isArray(regRes) ? regRes : []);
+      if (Array.isArray(regList)) candidates.push(...regList);
+    }
+    const globalList = await fetchTemuLogisticsCarriers(appKey, appSecret, accessToken);
+    if (Array.isArray(globalList)) candidates.push(...globalList);
+
+    for (const c of candidates) {
+      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.name || '').trim().toLowerCase();
+      if (name.includes('correos')) {
+        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.id || 0);
+        if (cid > 0) {
+          // Prioritize standard Correos (ES Correos HD) over Correos Express
+          if (!name.includes('express') && !primaryIds.includes(cid)) {
+            primaryIds.push(cid);
+          } else if (!primaryIds.includes(cid) && !fallbackIds.includes(cid)) {
+            fallbackIds.push(cid);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  return [...primaryIds, ...fallbackIds];
+};
+
 const uploadTrackingToTemu = async (user, order) => {
   if (!user || !order || !order.tracking) return { success: false, action: 'skipped', reason: 'Missing order or tracking number' };
 
@@ -1420,8 +1452,10 @@ const uploadTrackingToTemu = async (user, order) => {
   const isDHL = !isPacketa && !isFedEx;
 
   // For Estonia (EE) Packeta orders, Temu Seller Center requires the Omniva tracking number (CC...EE) with courier "Omniva"
+  // For Spain (ES) Packeta orders (ES Correos HD), Temu Seller Center requires the Correos tracking number with courier "Correos"
   let trackingToSubmit = String(order.tracking || '').trim();
   let useEstoniaOmniva = false;
+  let useSpainCorreos = false;
   if (isPacketa && countryCode === 'EE') {
     let omnivaCode = String(order.externalTrackingCode || '').trim();
     if (!omnivaCode && order.carrierStatusText) {
@@ -1442,16 +1476,38 @@ const uploadTrackingToTemu = async (user, order) => {
       useEstoniaOmniva = true;
       order.externalTrackingCode = omnivaCode;
     }
+  } else if (isPacketa && countryCode === 'ES') {
+    let correosCode = String(order.externalTrackingCode || '').trim();
+    if (!correosCode && order.carrierStatusText) {
+      const m = String(order.carrierStatusText).match(/Tracking number:\s*([A-Z0-9]{10,25})/i);
+      if (m && m[1]) correosCode = m[1].trim().toUpperCase();
+    }
+    if (!correosCode) {
+      try {
+        const packetaService = require('./packeta.service');
+        const ext = await packetaService.getPacketCourierNumber(order.packetaPacketId || order.tracking, user, true);
+        if (ext && ext.courierNumber) {
+          correosCode = ext.courierNumber.trim().toUpperCase();
+        }
+      } catch (_) {}
+    }
+    if (correosCode) {
+      trackingToSubmit = correosCode;
+      useSpainCorreos = true;
+      order.externalTrackingCode = correosCode;
+    }
   }
 
-  // Clean Temu Courier Name: Estonia Packeta with CC...EE uses "Omniva"; other Packeta orders are strictly "Packeta"; DHL is "DHL"; FedEx is "FedEx"
-  const temuCourier = isFedEx ? "FedEx" : (useEstoniaOmniva ? "Omniva" : (isPacketa ? "Packeta" : "DHL"));
+  // Clean Temu Courier Name: Estonia Packeta -> "Omniva"; Spain Packeta -> "Correos"; other Packeta -> "Packeta"; DHL -> "DHL"; FedEx -> "FedEx"
+  const temuCourier = isFedEx
+    ? "FedEx"
+    : (useEstoniaOmniva ? "Omniva" : (useSpainCorreos ? "Correos" : (isPacketa ? "Packeta" : "DHL")));
 
   // Ensure temuCourierName & externalTrackingCode are updated and persisted in DB
   if (order._id) {
     const dbPatch = {};
     if (order.temuCourierName !== temuCourier) dbPatch.temuCourierName = temuCourier;
-    if (useEstoniaOmniva && trackingToSubmit) dbPatch.externalTrackingCode = trackingToSubmit;
+    if ((useEstoniaOmniva || useSpainCorreos) && trackingToSubmit) dbPatch.externalTrackingCode = trackingToSubmit;
     if (Object.keys(dbPatch).length > 0) {
       try {
         const TemuOrder = require("../models/temuOrder.model");
@@ -1464,6 +1520,7 @@ const uploadTrackingToTemu = async (user, order) => {
   // DHL: strictly 141252268 (never change for DHL!)
   // FedEx: strictly 699272611
   // Estonia Omniva: resolved dynamically via bg.logistics.companies.get (regionId 126) + carrierName "Omniva"
+  // Spain Correos: resolved dynamically via bg.logistics.companies.get (Spain) + carrierName "Correos"
   // Packeta: official Temu carrier ID across EU is 998264724 (with regional Packeta lookup fallback)
   let currentCarrierId = 141252268;
   let currentCarrierName = temuCourier;
@@ -1477,6 +1534,9 @@ const uploadTrackingToTemu = async (user, order) => {
   } else if (useEstoniaOmniva) {
     currentCarrierId = null;
     currentCarrierName = "Omniva";
+  } else if (useSpainCorreos) {
+    currentCarrierId = null;
+    currentCarrierName = "Correos";
   } else if (isPacketa) {
     currentCarrierId = 998264724;
     currentCarrierName = "Packeta";
@@ -1541,11 +1601,14 @@ const uploadTrackingToTemu = async (user, order) => {
       }));
     }
 
-    // Build candidate carrier IDs (for Estonia Omniva, resolve Omniva carrier IDs; for other Packeta, resolve Packeta IDs)
+    // Build candidate carrier IDs (for Estonia Omniva -> Omniva IDs; Spain Correos -> Correos IDs; other Packeta -> Packeta IDs)
     let candidateCarrierIds = [currentCarrierId];
     if (useEstoniaOmniva) {
       const omnivaIds = await resolveOmnivaCarrierIds(appKey, appSecret, accessToken, 'EE');
       candidateCarrierIds = omnivaIds.length > 0 ? omnivaIds : [null];
+    } else if (useSpainCorreos) {
+      const correosIds = await resolveCorreosCarrierIds(appKey, appSecret, accessToken, 'ES');
+      candidateCarrierIds = correosIds.length > 0 ? correosIds : [null];
     } else if (isPacketa) {
       candidateCarrierIds = await resolvePacketaCarrierIds(appKey, appSecret, accessToken, countryCode);
     }
@@ -1719,7 +1782,7 @@ const uploadTrackingToTemu = async (user, order) => {
               trackingUploadedToTemu: true,
               trackingUploadedAt: new Date(),
               temuCourierName: currentCarrierName,
-              ...(useEstoniaOmniva ? { externalTrackingCode: trackingToSubmit } : {})
+              ...((useEstoniaOmniva || useSpainCorreos) ? { externalTrackingCode: trackingToSubmit } : {})
             }
           }
         );
@@ -1917,5 +1980,7 @@ exports.fetchTemuOrderShipmentInfo = fetchTemuOrderShipmentInfo;
 exports.fetchTemuLogisticsCarriers = fetchTemuLogisticsCarriers;
 exports.calculateTemuPackageInfo = calculateTemuPackageInfo;
 exports.submitTemuReturnResolution = submitTemuReturnResolution;
+exports.callTemuRouterRaw = callTemuRouterRaw;
+exports.TEMU_SITE_ID_TO_COUNTRY = TEMU_SITE_ID_TO_COUNTRY;
 
 
