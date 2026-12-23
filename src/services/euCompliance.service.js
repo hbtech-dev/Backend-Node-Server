@@ -1453,9 +1453,16 @@ function startEuComplianceBackgroundMonitor() {
         ]
       });
       for (const u of users) {
-        await syncUserEuListings(u).catch((err) => {
-          console.warn(`⚠️ [EU Compliance Monitor] Sync failed for ${u.email}:`, err.message);
-        });
+        await syncUserEuListings(u)
+          .then(() => {
+            try {
+              const ctrl = require('../controllers/euCompliance.controller');
+              if (ctrl?.invalidateEuComplianceCache) ctrl.invalidateEuComplianceCache(u._id);
+            } catch (_) {}
+          })
+          .catch((err) => {
+            console.warn(`⚠️ [EU Compliance Monitor] Sync failed for ${u.email}:`, err.message);
+          });
       }
     } catch (err) {
       console.warn('⚠️ [EU Compliance Monitor] Sweep error:', err.message);

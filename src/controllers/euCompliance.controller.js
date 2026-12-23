@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/user.model');
 const EuListing = require('../models/euListing.model');
 const EuListingReport = require('../models/euListingReport.model');
@@ -15,34 +16,174 @@ const {
   generateDailyReport
 } = require('../services/euCompliance.service');
 
+// Fast server-side in-memory TTL cache (Redis-style key prefixing + instant invalidation on writes)
+const euCache = new Map();
+const EU_CACHE_TTL_MS = 120 * 1000; // 2 minutes for listings, stats, reports, history
+const EU_ALERTS_CACHE_TTL_MS = 20 * 1000; // 20 seconds for alerts polling
+const EU_CACHE_MAX_ENTRIES = 600;
+
+function getEuCache(key, ttlMs = EU_CACHE_TTL_MS) {
+  const entry = euCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > ttlMs) {
+    euCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setEuCache(key, value) {
+  if (euCache.size >= EU_CACHE_MAX_ENTRIES) {
+    const oldestKey = euCache.keys().next().value;
+    if (oldestKey) euCache.delete(oldestKey);
+  }
+  euCache.set(key, { value, ts: Date.now() });
+}
+
+function invalidateEuComplianceCache(userId) {
+  if (!userId) {
+    euCache.clear();
+    return;
+  }
+  const prefix = `${String(userId)}:`;
+  for (const key of euCache.keys()) {
+    if (key.startsWith(prefix)) euCache.delete(key);
+  }
+}
+exports.invalidateEuComplianceCache = invalidateEuComplianceCache;
+
+/**
+ * Compute per-user KPI counts & countryStats via fast MongoDB aggregation (cached per userId).
+ */
+async function getUserEuSummaryStats(userId, bypassCache = false) {
+  const statsKey = `${String(userId)}:stats`;
+  if (!bypassCache) {
+    const cached = getEuCache(statsKey);
+    if (cached) return cached;
+  }
+
+  const userObjectId = mongoose.Types.ObjectId.isValid(userId)
+    ? new mongoose.Types.ObjectId(userId)
+    : userId;
+
+  const grouped = await EuListing.aggregate([
+    { $match: { user: userObjectId } },
+    {
+      $project: {
+        country: { $ifNull: ['$country', 'DE'] },
+        status: { $ifNull: ['$status', 'active'] },
+        openViolations: {
+          $size: {
+            $filter: {
+              input: { $ifNull: ['$complianceIssues', []] },
+              as: 'iss',
+              cond: { $eq: ['$$iss.status', 'open'] }
+            }
+          }
+        }
+      }
+    },
+    {
+      $group: {
+        _id: { country: '$country', status: '$status' },
+        count: { $sum: 1 },
+        openViolations: { $sum: '$openViolations' }
+      }
+    }
+  ]);
+
+  const counts = {
+    total: 0,
+    active: 0,
+    suspended: 0,
+    rejected: 0,
+    inactive: 0,
+    under_review: 0,
+    openViolations: 0,
+    countriesActive: 0
+  };
+  const countryStats = {};
+
+  for (const row of grouped) {
+    const c = row._id.country || 'DE';
+    const st = row._id.status || 'active';
+    const cnt = Number(row.count) || 0;
+    const openV = Number(row.openViolations) || 0;
+
+    counts.total += cnt;
+    if (counts[st] !== undefined) counts[st] += cnt;
+    counts.openViolations += openV;
+
+    if (!countryStats[c]) {
+      countryStats[c] = { country: c, total: 0, active: 0, suspended: 0, rejected: 0, inactive: 0, under_review: 0, openViolations: 0 };
+    }
+    countryStats[c].total += cnt;
+    if (countryStats[c][st] !== undefined) countryStats[c][st] += cnt;
+    countryStats[c].openViolations += openV;
+  }
+  counts.countriesActive = Object.keys(countryStats).length;
+
+  const result = { counts, countryStats };
+  setEuCache(statsKey, result);
+  return result;
+}
+
 /**
  * GET /api/v1/eu-compliance/listings
- * Returns listings, status KPI counts, per-country counts, and EU marketplace metadata.
+ * Returns paginated listings, cached KPI counts, per-country counts, and EU marketplace metadata.
  */
 exports.getListings = catchAsync(async (req, res) => {
   const userId = req.user.id;
-  const { country = 'all', status = 'all', search = '', marketplace = 'all', onlyIssues = 'false' } = req.query;
+  const {
+    country = 'all',
+    status = 'all',
+    search = '',
+    marketplace = 'all',
+    onlyIssues = 'false',
+    page: rawPage,
+    limit: rawLimit,
+    force = 'false'
+  } = req.query;
 
-  const baseFilter = { user: userId };
+  const bypassCache = force === 'true';
+  const page = Math.max(1, parseInt(rawPage, 10) || 1);
+  // limit=0 means "All" (capped at 2500); default is 25 per page for instant rendering
+  const parsedLimit = rawLimit !== undefined ? parseInt(rawLimit, 10) : 25;
+  const limit = Number.isNaN(parsedLimit) ? 25 : (parsedLimit <= 0 ? 0 : Math.min(parsedLimit, 2500));
+
+  const normCountry = String(country || 'all').toUpperCase();
+  const normStatus = String(status || 'all').toLowerCase();
+  const normSearch = String(search || '').trim();
+  const normMarketplace = String(marketplace || 'all');
+  const normOnlyIssues = onlyIssues === 'true' ? 'true' : 'false';
+
+  const cacheKey = `${String(userId)}:listings:${normCountry}:${normStatus}:${normMarketplace}:${normOnlyIssues}:${normSearch.toLowerCase()}:p${page}:l${limit}`;
+  if (!bypassCache) {
+    const cachedPayload = getEuCache(cacheKey);
+    if (cachedPayload) {
+      return res.status(200).json(cachedPayload);
+    }
+  }
+
   const queryFilter = { user: userId };
 
   if (country && country !== 'all') {
-    queryFilter.country = String(country).toUpperCase();
+    queryFilter.country = normCountry;
   }
   if (status && status !== 'all') {
-    queryFilter.status = String(status).toLowerCase();
+    queryFilter.status = normStatus;
   }
   if (marketplace && marketplace !== 'all') {
-    queryFilter.marketplace = marketplace;
+    queryFilter.marketplace = normMarketplace;
   }
-  if (onlyIssues === 'true') {
+  if (normOnlyIssues === 'true') {
     queryFilter.$or = [
       { status: { $in: ['suspended', 'rejected', 'inactive', 'under_review'] } },
       { 'complianceIssues.status': 'open' }
     ];
   }
-  if (search && String(search).trim()) {
-    const safeRegex = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  if (normSearch) {
+    const safeRegex = new RegExp(normSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     const searchOr = [
       { title: safeRegex },
       { productId: safeRegex },
@@ -59,47 +200,44 @@ exports.getListings = catchAsync(async (req, res) => {
     }
   }
 
-  const [listings, allUserListings] = await Promise.all([
-    EuListing.find(queryFilter).sort({ updatedAt: -1, ordersCount: -1 }).limit(2500).lean(),
-    EuListing.find(baseFilter, { status: 1, country: 1, complianceIssues: 1, updatedAt: 1 }).lean()
+  const listQuery = EuListing.find(queryFilter, {
+    issueHistory: { $slice: 8 },
+    description: 0
+  })
+    .sort({ updatedAt: -1, ordersCount: -1 });
+
+  if (limit > 0) {
+    listQuery.skip((page - 1) * limit).limit(limit);
+  } else {
+    listQuery.limit(2500);
+  }
+
+  const [listings, filteredTotal, summary] = await Promise.all([
+    listQuery.lean(),
+    EuListing.countDocuments(queryFilter),
+    getUserEuSummaryStats(userId, bypassCache)
   ]);
 
-  const counts = {
-    total: allUserListings.length,
-    active: 0,
-    suspended: 0,
-    rejected: 0,
-    inactive: 0,
-    under_review: 0,
-    openViolations: 0,
-    countriesActive: 0
-  };
-  const countryStats = {};
+  const totalPages = limit > 0 ? Math.max(1, Math.ceil(filteredTotal / limit)) : 1;
 
-  for (const l of allUserListings) {
-    if (counts[l.status] !== undefined) counts[l.status]++;
-    const openV = (l.complianceIssues || []).filter((i) => i.status === 'open').length;
-    counts.openViolations += openV;
-
-    const c = l.country || 'DE';
-    if (!countryStats[c]) {
-      countryStats[c] = { country: c, total: 0, active: 0, suspended: 0, rejected: 0, inactive: 0, under_review: 0, openViolations: 0 };
-    }
-    countryStats[c].total++;
-    if (countryStats[c][l.status] !== undefined) countryStats[c][l.status]++;
-    countryStats[c].openViolations += openV;
-  }
-  counts.countriesActive = Object.keys(countryStats).length;
-
-  res.status(200).json({
+  const payload = {
     status: 'success',
     data: {
       listings,
-      counts,
-      countryStats,
+      pagination: {
+        page: Math.min(page, totalPages),
+        limit,
+        total: filteredTotal,
+        totalPages
+      },
+      counts: summary.counts,
+      countryStats: summary.countryStats,
       marketplaces: EU_MARKETPLACES
     }
-  });
+  };
+
+  setEuCache(cacheKey, payload);
+  res.status(200).json(payload);
 });
 
 /**
@@ -109,6 +247,7 @@ exports.getListings = catchAsync(async (req, res) => {
 exports.syncListings = catchAsync(async (req, res) => {
   const user = await User.findById(req.user.id);
   const result = await syncUserEuListings(user);
+  invalidateEuComplianceCache(req.user.id);
 
   res.status(200).json({
     status: 'success',
@@ -207,6 +346,7 @@ exports.createListing = catchAsync(async (req, res, next) => {
   }
 
   await generateDailyReport(user._id, 'manual').catch(() => {});
+  invalidateEuComplianceCache(user._id);
 
   res.status(201).json({
     status: 'success',
@@ -354,6 +494,7 @@ exports.updateListing = catchAsync(async (req, res, next) => {
 
   await listing.save();
   await generateDailyReport(user._id, 'manual').catch(() => {});
+  invalidateEuComplianceCache(user._id);
 
   res.status(200).json({
     status: 'success',
@@ -372,6 +513,7 @@ exports.deleteListing = catchAsync(async (req, res, next) => {
   if (!deleted) {
     return next(new AppError('EU listing not found.', 404));
   }
+  invalidateEuComplianceCache(req.user.id);
   res.status(200).json({
     status: 'success',
     message: 'EU listing deleted.'
@@ -417,6 +559,7 @@ exports.generateAiFix = catchAsync(async (req, res, next) => {
     createdAt: new Date()
   });
   await listing.save();
+  invalidateEuComplianceCache(req.user.id);
 
   res.status(200).json({
     status: 'success',
@@ -432,11 +575,22 @@ exports.generateAiFix = catchAsync(async (req, res, next) => {
 
 /**
  * GET /api/v1/eu-compliance/history
- * Module 8: Issue History — aggregated timeline of violations, status transitions, and corrections.
+ * Module 8: Issue History — paginated & cached timeline of violations, status transitions, and corrections.
  */
 exports.getIssueHistory = catchAsync(async (req, res) => {
-  const { country = 'all', eventType = 'all', limit = 150 } = req.query;
-  const matchFilter = { user: req.user.id };
+  const userId = req.user.id;
+  const { country = 'all', eventType = 'all', page: rawPage, limit: rawLimit, force = 'false' } = req.query;
+  const page = Math.max(1, parseInt(rawPage, 10) || 1);
+  const parsedLimit = rawLimit !== undefined ? parseInt(rawLimit, 10) : 25;
+  const limit = Number.isNaN(parsedLimit) ? 25 : (parsedLimit <= 0 ? 250 : Math.min(parsedLimit, 500));
+
+  const cacheKey = `${String(userId)}:history:${String(country).toUpperCase()}:${eventType}:p${page}:l${limit}`;
+  if (force !== 'true') {
+    const cached = getEuCache(cacheKey);
+    if (cached) return res.status(200).json(cached);
+  }
+
+  const matchFilter = { user: userId, 'issueHistory.0': { $exists: true } };
   if (country && country !== 'all') matchFilter.country = String(country).toUpperCase();
 
   const listings = await EuListing.find(matchFilter, {
@@ -446,7 +600,7 @@ exports.getIssueHistory = catchAsync(async (req, res) => {
     country: 1,
     marketplace: 1,
     status: 1,
-    issueHistory: 1
+    issueHistory: { $slice: 20 }
   }).lean();
 
   const timeline = [];
@@ -475,35 +629,52 @@ exports.getIssueHistory = catchAsync(async (req, res) => {
 
   timeline.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
-  res.status(200).json({
+  const total = timeline.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const safePage = Math.min(page, totalPages);
+  const start = (safePage - 1) * limit;
+
+  const payload = {
     status: 'success',
     data: {
-      history: timeline.slice(0, Math.min(Number(limit) || 150, 500)),
-      total: timeline.length
+      history: timeline.slice(start, start + limit),
+      total,
+      pagination: { page: safePage, limit, total, totalPages }
     }
-  });
+  };
+  setEuCache(cacheKey, payload);
+  res.status(200).json(payload);
 });
 
 /**
  * GET /api/v1/eu-compliance/reports
- * Module 7: Daily Reports — returns stored daily reports (auto-generating today's if missing).
+ * Module 7: Daily Reports — cached list of stored daily reports (auto-generating today's if missing).
  */
 exports.getDailyReports = catchAsync(async (req, res) => {
-  const today = new Date().toISOString().slice(0, 10);
-  const existingToday = await EuListingReport.findOne({ user: req.user.id, reportDate: today }).lean();
-  if (!existingToday) {
-    await generateDailyReport(req.user.id, 'auto_daily', today).catch(() => {});
+  const userId = req.user.id;
+  const cacheKey = `${String(userId)}:reports`;
+  if (req.query.force !== 'true') {
+    const cached = getEuCache(cacheKey);
+    if (cached) return res.status(200).json(cached);
   }
 
-  const reports = await EuListingReport.find({ user: req.user.id })
+  const today = new Date().toISOString().slice(0, 10);
+  const existingToday = await EuListingReport.findOne({ user: userId, reportDate: today }).lean();
+  if (!existingToday) {
+    await generateDailyReport(userId, 'auto_daily', today).catch(() => {});
+  }
+
+  const reports = await EuListingReport.find({ user: userId })
     .sort({ reportDate: -1 })
     .limit(30)
     .lean();
 
-  res.status(200).json({
+  const payload = {
     status: 'success',
     data: { reports }
-  });
+  };
+  setEuCache(cacheKey, payload);
+  res.status(200).json(payload);
 });
 
 /**
@@ -512,6 +683,7 @@ exports.getDailyReports = catchAsync(async (req, res) => {
  */
 exports.triggerDailyReport = catchAsync(async (req, res) => {
   const report = await generateDailyReport(req.user.id, 'manual', req.body?.reportDate || null);
+  invalidateEuComplianceCache(req.user.id);
   res.status(200).json({
     status: 'success',
     message: `Daily EU Listing Report (${report.reportDate}) generated!`,
@@ -524,18 +696,27 @@ exports.triggerDailyReport = catchAsync(async (req, res) => {
  * Module 6: Notifications feed specifically for EU Listing alerts (Suspended, Rejected, Inactive).
  */
 exports.getAlerts = catchAsync(async (req, res) => {
+  const userId = req.user.id;
+  const cacheKey = `${String(userId)}:alerts`;
+  if (req.query.force !== 'true') {
+    const cached = getEuCache(cacheKey, EU_ALERTS_CACHE_TTL_MS);
+    if (cached) return res.status(200).json(cached);
+  }
+
   const alerts = await Notification.find({
-    user: req.user.id,
+    user: userId,
     title: /EU Listing/i
   })
     .sort({ createdAt: -1 })
     .limit(50)
     .lean();
 
-  res.status(200).json({
+  const payload = {
     status: 'success',
     data: { alerts }
-  });
+  };
+  setEuCache(cacheKey, payload);
+  res.status(200).json(payload);
 });
 
 /**
