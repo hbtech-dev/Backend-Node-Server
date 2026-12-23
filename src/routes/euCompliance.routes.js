@@ -18,5 +18,6 @@ router.get('/history', euComplianceController.getIssueHistory);
 router.get('/reports', euComplianceController.getDailyReports);
 router.post('/reports/generate', euComplianceController.triggerDailyReport);
 router.get('/alerts', euComplianceController.getAlerts);
+router.get('/debug-probe', euComplianceController.debugProbe);
 
 module.exports = router;

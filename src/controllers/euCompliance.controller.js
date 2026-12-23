@@ -537,3 +537,28 @@ exports.getAlerts = catchAsync(async (req, res) => {
     data: { alerts }
   });
 });
+
+/**
+ * GET /api/v1/eu-compliance/debug-probe
+ * Probes 1 connected Temu shop (optional ?region=DE) and returns raw Temu Goods & Compliance diagnostics.
+ */
+exports.debugProbe = catchAsync(async (req, res) => {
+  const { fetchLiveTemuEuGoods } = require('../services/euCompliance.service');
+  const user = await User.findById(req.user.id).lean();
+  const shops = (user?.temuIntegrations || []).filter((s) => s.isConnected && s.accessToken);
+  const targetRegion = String(req.query.region || '').toUpperCase();
+  const shop = (targetRegion ? shops.find((s) => String(s.region || '').toUpperCase() === targetRegion) : null) || shops[0];
+  if (!shop) {
+    return res.status(200).json({ status: 'success', data: { message: 'No connected Temu shop found' } });
+  }
+  const probe = await fetchLiveTemuEuGoods(shop);
+  res.status(200).json({
+    status: 'success',
+    data: {
+      shopName: shop.shopName,
+      region: shop.region,
+      diagnostics: probe.diagnostics,
+      sampleListings: probe.listings.slice(0, 10)
+    }
+  });
+});

@@ -1,10 +1,75 @@
+const crypto = require('crypto');
+const httpFetch = require('../utils/httpHelper');
 const EuListing = require('../models/euListing.model');
 const EuListingReport = require('../models/euListingReport.model');
 const TemuOrder = require('../models/temuOrder.model');
 const Inventory = require('../models/inventoryItem.model');
 const Notification = require('../models/notification.model');
-const { callTemuRouterRaw, TEMU_SITE_ID_TO_COUNTRY } = require('./temuSync.service');
+const { TEMU_SITE_ID_TO_COUNTRY } = require('./temuSync.service');
 const emailService = require('./email.service');
+
+/**
+ * Temu Open Platform EU router helper with proper JSON serialization for nested
+ * arrays/objects in the MD5 signature and full error diagnostics.
+ */
+async function callTemuEuApi(appKey, appSecret, accessToken, type, params = {}) {
+  const url = process.env.TEMU_ROUTER_URL || 'https://openapi-b-eu.temu.com/openapi/router';
+  const payload = {
+    app_key: String(appKey || '').trim(),
+    access_token: String(accessToken || '').trim(),
+    timestamp: Math.floor(Date.now() / 1000).toString(),
+    type,
+    ...params
+  };
+
+  // Remove undefined keys before signing
+  for (const k of Object.keys(payload)) {
+    if (payload[k] === undefined) delete payload[k];
+  }
+
+  const sortedKeys = Object.keys(payload).sort();
+  const signStr =
+    String(appSecret || '').trim() +
+    sortedKeys
+      .map((k) => {
+        const v = payload[k];
+        const serialized = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+        return `${k}${serialized}`;
+      })
+      .join('') +
+    String(appSecret || '').trim();
+  const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
+
+  try {
+    const res = await httpFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, sign }),
+      timeout: 10000
+    });
+    if (!res || !res.ok) {
+      return { ok: false, errorCode: res ? res.status : 0, errorMsg: `HTTP ${res ? res.status : 'TIMEOUT'}`, result: null };
+    }
+    const data = await res.json().catch(() => null);
+    if (!data) {
+      return { ok: false, errorCode: -1, errorMsg: 'Invalid JSON response', result: null };
+    }
+    const isOk = data.success === true || data.errorCode === 1000000 || data.errorCode === 0;
+    if (!isOk) {
+      return {
+        ok: false,
+        errorCode: data.errorCode || data.error_code || -1,
+        errorMsg: data.errorMsg || data.error_msg || 'Temu API error',
+        result: null,
+        raw: data
+      };
+    }
+    const result = data.result !== undefined && data.result !== null ? data.result : (data.response || data.data || data);
+    return { ok: true, errorCode: 0, errorMsg: '', result };
+  } catch (err) {
+    return { ok: false, errorCode: -2, errorMsg: err.message || 'Network error', result: null };
+  }
+}
 
 // All 27 EU Member States (+ GB & CH where European sellers frequently sell)
 const EU_MARKETPLACES = [
@@ -315,109 +380,372 @@ async function upsertEuListing(user, data, actor = 'Temu Sync') {
 }
 
 /**
- * Probe Temu EU Goods & Compliance Open API endpoints for a connected integration
- * and return any live product listings + compliance violations found.
+ * Map a single raw Temu goods item into our canonical EU listing structure.
+ */
+function mapTemuGoodsRecord(g, integration, forcedStatus = null, sourceApi = 'temu.local.goods.list.retrieve') {
+  const goodsId = String(g.goodsId || g.goods_id || g.productId || g.id || '').trim();
+  if (!goodsId) return [];
+
+  const rawSkus = g.skuList || g.sku_list || g.skus || g.skuInfoList || [];
+  const variations = Array.isArray(rawSkus)
+    ? rawSkus.map((sk) => {
+        const skStock = Number(sk.quantity ?? sk.stock ?? sk.skuQuantity ?? sk.availableQuantity ?? 0);
+        const skRawStatus = sk.status ?? sk.skuStatus ?? sk.saleStatus ?? g.goodsStatus ?? g.status;
+        return {
+          skuId: String(sk.skuId || sk.sku_id || '').trim(),
+          skuCode: String(sk.outSkuSn || sk.skuSn || sk.skuCode || sk.skuId || '').trim(),
+          variationName: String(sk.specName || sk.variationName || sk.skuName || sk.spec || 'Standard').trim(),
+          packSize: String(sk.packSize || sk.specValue || '').trim(),
+          price: Number(sk.price || sk.salePrice || sk.skuPrice || g.price || 0),
+          stock: Number.isFinite(skStock) ? skStock : 0,
+          status: forcedStatus || normalizeListingStatus(skRawStatus)
+        };
+      })
+    : [];
+
+  const primarySku = variations[0]?.skuCode || variations[0]?.skuId || String(g.outGoodsSn || g.sku || goodsId).trim();
+  const skuStockSum = variations.reduce((s, v) => s + (Number(v.stock) || 0), 0);
+  const rawStock = g.quantity ?? g.stock ?? g.availableQuantity;
+  const totalStock = variations.length > 0 ? skuStockSum : (rawStock !== undefined ? Number(rawStock) : 0);
+
+  const rawStatus =
+    g.goodsStatus ??
+    g.goodsStatusChangeType ??
+    g.status ??
+    g.auditStatus ??
+    g.saleStatus ??
+    g.statusDesc ??
+    '';
+
+  const rejReason = String(
+    g.rejectReason ||
+      g.rejectionReason ||
+      g.auditFailReason ||
+      g.violationReason ||
+      g.illegalReason ||
+      g.punishReason ||
+      g.suspendReason ||
+      g.offSaleReason ||
+      g.inactiveReason ||
+      ''
+  ).trim();
+
+  // Determine exact status:
+  // 1) Explicit forcedStatus from Temu's search bucket (INACTIVE / DRAFT / INCOMPLETE / ACTIVE)
+  // 2) Override to suspended/rejected if violation/rejection reason or raw status explicitly indicates it
+  let resolvedStatus = forcedStatus || normalizeListingStatus(rawStatus);
+  const rawLower = String(rawStatus).toLowerCase();
+  const reasonLower = rejReason.toLowerCase();
+
+  if (
+    rawLower.includes('suspend') ||
+    rawLower.includes('block') ||
+    rawLower.includes('violat') ||
+    rawLower.includes('punish') ||
+    reasonLower.includes('suspend') ||
+    reasonLower.includes('violation') ||
+    reasonLower.includes('blocked')
+  ) {
+    resolvedStatus = 'suspended';
+  } else if (
+    rawLower.includes('reject') ||
+    rawLower.includes('refus') ||
+    rawLower.includes('audit_fail') ||
+    reasonLower.includes('reject') ||
+    reasonLower.includes('disapprov') ||
+    (forcedStatus === 'under_review' && Boolean(rejReason))
+  ) {
+    resolvedStatus = 'rejected';
+  } else if (
+    forcedStatus === 'active' &&
+    (g.isOnSale === false || g.onSale === false || String(g.saleStatus).toLowerCase() === 'off_sale')
+  ) {
+    resolvedStatus = 'inactive';
+  }
+
+  // Resolve target EU country: prefer Temu siteId if present, else the shop's mapped region (e.g. DE, ES, FR...)
+  const shopRegion = String(integration.region || '').toUpperCase().trim();
+  const siteIds = Array.isArray(g.siteIdList) && g.siteIdList.length > 0
+    ? g.siteIdList
+    : [g.siteId || g.site_id || integration.siteId || 0];
+
+  return siteIds.map((sid) => {
+    const resolvedCountry =
+      (sid && TEMU_SITE_ID_TO_COUNTRY[Number(sid)]) ||
+      resolveCountryFromSiteOrText(0, g.country || g.region || shopRegion || 'DE');
+    return {
+      marketplace: 'Temu',
+      shopName: integration.shopName || '',
+      siteId: Number(sid) || Number(integration.siteId) || 0,
+      country: resolvedCountry,
+      productId: goodsId,
+      sku: primarySku,
+      allSkus: variations.map((v) => v.skuCode || v.skuId).filter(Boolean),
+      title: String(g.goodsName || g.goods_name || g.title || `Temu Product ${goodsId}`).trim(),
+      description: String(g.goodsDesc || g.description || '').trim(),
+      productImage: String(
+        g.thumbUrl || g.imageUrl || g.hdThumbUrl || g.mainImgUrl || (Array.isArray(g.images) ? g.images[0] : '') || ''
+      ).trim(),
+      category: String(g.catName || g.categoryName || 'Dietary Supplements').trim(),
+      price: Number(g.price || g.minPrice || variations[0]?.price || 0),
+      stock: Number.isFinite(totalStock) ? totalStock : 0,
+      variations,
+      status: resolvedStatus,
+      rejectionReason: rejReason,
+      sourceApi,
+      authoritativeStatus: true
+    };
+  });
+}
+
+/**
+ * Fetch ALL live Temu EU goods (Active, Inactive, Incomplete/Under Review, Draft, Rejected/Compliance)
+ * for a connected store using official Temu Open Platform endpoints and required status filters.
  */
 async function fetchLiveTemuEuGoods(integration) {
-  const { appKey, appSecret, accessToken, shopName } = integration;
-  const listings = [];
+  const { appKey, appSecret, accessToken, shopName, region } = integration;
+  const listingsByKey = new Map();
   const diagnostics = {
     shopName: shopName || appKey,
+    region: region || '',
     goodsApiAvailable: false,
     complianceApiAvailable: false,
     endpointsChecked: [],
+    errors: [],
+    countsByBucket: { active: 0, inactive: 0, rejected: 0, suspended: 0, under_review: 0 },
     liveItemsFound: 0
   };
 
-  // 1. Probe valid Temu EU Goods List endpoints (verified active on openapi-b-eu.temu.com)
-  const goodsEndpoints = [
-    { type: 'bg.local.goods.list.query', params: { pageNo: 1, pageSize: 100 } },
-    { type: 'temu.local.goods.list.retrieve', params: { pageSize: 100 } }
+  const addMappedItems = (items) => {
+    for (const item of items) {
+      const k = `${item.country}|${item.productId}`;
+      const prev = listingsByKey.get(k);
+      // Higher-priority statuses (suspended > rejected > inactive > under_review > active) win if an item appears twice
+      const priority = { suspended: 5, rejected: 4, inactive: 3, under_review: 2, active: 1 };
+      if (!prev || (priority[item.status] || 0) >= (priority[prev.status] || 0)) {
+        listingsByKey.set(k, prev ? { ...prev, ...item, rejectionReason: item.rejectionReason || prev.rejectionReason } : item);
+      }
+    }
+  };
+
+  // 1. Primary official Temu Local Goods Retrieve API: query EACH status bucket explicitly!
+  // Per Temu docs: goodsSearchType accepts 'ACTIVE', 'INACTIVE', 'INCOMPLETE', 'DRAFT'
+  const retrieveBuckets = [
+    { searchType: 'ACTIVE', forcedStatus: 'active' },
+    { searchType: 'INACTIVE', forcedStatus: 'inactive' },
+    { searchType: 'INCOMPLETE', forcedStatus: 'under_review' },
+    { searchType: 'DRAFT', forcedStatus: 'inactive' }
   ];
 
-  for (const ep of goodsEndpoints) {
-    diagnostics.endpointsChecked.push(ep.type);
-    const res = await callTemuRouterRaw(appKey, appSecret, accessToken, ep.type, ep.params);
-    if (!res) continue;
+  let retrieveWorked = false;
+  for (const bucket of retrieveBuckets) {
+    let pageToken = undefined;
+    let pageCount = 0;
 
-    const rawList =
-      res.goodsList ||
-      res.goods_list ||
-      res.data?.goodsList ||
-      res.productList ||
-      res.list ||
-      (Array.isArray(res) ? res : []);
+    while (pageCount < 4) {
+      pageCount++;
+      const params = {
+        goodsSearchType: bucket.searchType,
+        pageSize: 100,
+        ...(pageToken ? { pageToken } : {})
+      };
+      if (pageCount === 1) diagnostics.endpointsChecked.push(`temu.local.goods.list.retrieve:${bucket.searchType}`);
+      const res = await callTemuEuApi(appKey, appSecret, accessToken, 'temu.local.goods.list.retrieve', params);
 
-    if (Array.isArray(rawList) && rawList.length > 0) {
-      diagnostics.goodsApiAvailable = true;
-      for (const g of rawList) {
-        const goodsId = String(g.goodsId || g.goods_id || g.productId || g.id || '').trim();
-        if (!goodsId) continue;
-
-        const rawSkus = g.skuList || g.sku_list || g.skus || [];
-        const variations = Array.isArray(rawSkus)
-          ? rawSkus.map((sk) => ({
-              skuId: String(sk.skuId || sk.sku_id || '').trim(),
-              skuCode: String(sk.outSkuSn || sk.skuSn || sk.skuCode || sk.skuId || '').trim(),
-              variationName: String(sk.specName || sk.variationName || sk.skuName || 'Standard').trim(),
-              packSize: String(sk.packSize || sk.specValue || '').trim(),
-              price: Number(sk.price || sk.salePrice || g.price || 0),
-              stock: Number(sk.quantity || sk.stock || sk.skuQuantity || 0),
-              status: normalizeListingStatus(sk.status || sk.skuStatus || g.goodsStatus || g.status)
-            }))
-          : [];
-
-        const primarySku = variations[0]?.skuCode || variations[0]?.skuId || String(g.outGoodsSn || g.sku || goodsId);
-        const totalStock = variations.reduce((s, v) => s + (Number(v.stock) || 0), 0) || Number(g.quantity || g.stock || 0);
-        const rawStatus = g.goodsStatus ?? g.status ?? g.auditStatus ?? g.saleStatus ?? 'active';
-        const rejReason = String(
-          g.rejectReason ||
-            g.rejectionReason ||
-            g.auditFailReason ||
-            g.violationReason ||
-            g.punishReason ||
-            g.suspendReason ||
-            ''
-        ).trim();
-
-        // A single goods record may list multiple target EU siteIds
-        const siteIds = Array.isArray(g.siteIdList) && g.siteIdList.length > 0
-          ? g.siteIdList
-          : [g.siteId || g.site_id || 102];
-
-        for (const sid of siteIds) {
-          listings.push({
-            marketplace: 'Temu',
-            shopName: shopName || '',
-            siteId: Number(sid) || 102,
-            country: resolveCountryFromSiteOrText(sid, g.country || g.region),
-            productId: goodsId,
-            sku: primarySku,
-            title: String(g.goodsName || g.goods_name || g.title || `Temu Product ${goodsId}`).trim(),
-            description: String(g.goodsDesc || g.description || '').trim(),
-            productImage: String(g.thumbUrl || g.imageUrl || g.hdThumbUrl || (Array.isArray(g.images) ? g.images[0] : '') || '').trim(),
-            category: String(g.catName || g.categoryName || 'Dietary Supplements').trim(),
-            price: Number(g.price || g.minPrice || variations[0]?.price || 0),
-            stock: totalStock,
-            variations,
-            status: totalStock === 0 && normalizeListingStatus(rawStatus) === 'active' ? 'inactive' : normalizeListingStatus(rawStatus),
-            rejectionReason: rejReason,
-            sourceApi: ep.type,
-            authoritativeStatus: true
+      if (!res.ok) {
+        if (pageCount === 1) {
+          diagnostics.errors.push({
+            endpoint: `temu.local.goods.list.retrieve:${bucket.searchType}`,
+            errorCode: res.errorCode,
+            errorMsg: res.errorMsg
           });
         }
+        // Stop retrying remaining buckets if IP whitelist or auth/scope rejected this endpoint entirely
+        if ([5000003, 3000003, 3000011, 3000014, 3000015, 4000001, 4000002].includes(Number(res.errorCode))) {
+          break;
+        }
+        break;
       }
-      diagnostics.liveItemsFound = listings.length;
+
+      retrieveWorked = true;
+      diagnostics.goodsApiAvailable = true;
+      const payload = res.result || {};
+      const rawList =
+        payload.goodsList ||
+        payload.goods_list ||
+        payload.data?.goodsList ||
+        payload.list ||
+        (Array.isArray(payload) ? payload : []);
+
+      if (Array.isArray(rawList) && rawList.length > 0) {
+        for (const g of rawList) {
+          addMappedItems(mapTemuGoodsRecord(g, integration, bucket.forcedStatus, 'temu.local.goods.list.retrieve'));
+        }
+      }
+
+      const nextToken = payload.nextPageToken || payload.pageToken || '';
+      if (!nextToken || nextToken === pageToken || !Array.isArray(rawList) || rawList.length < 100) {
+        break;
+      }
+      pageToken = nextToken;
+    }
+
+    // If first bucket hit fatal error (like NOT_IN_IP_WHITE_LIST or type not exists), don't hammer remaining buckets
+    const lastErr = diagnostics.errors[diagnostics.errors.length - 1];
+    if (!retrieveWorked && lastErr && [5000003, 3000003, 3000011, 3000014, 3000015].includes(Number(lastErr.errorCode))) {
       break;
     }
   }
 
-  // Compliance/rejection fields are already returned inline by bg.local.goods.list.query / temu.local.goods.list.retrieve
-  if (listings.some((l) => Boolean(l.rejectionReason))) {
-    diagnostics.complianceApiAvailable = true;
+  // 2. Fallback: bg.local.goods.list.query with official goodsStatusFilterType values (1, 4, 5)
+  // Only run if temu.local.goods.list.retrieve did NOT succeed for this store
+  if (!retrieveWorked) {
+    const queryFilters = [
+      { filterType: 1, forcedStatus: null }, // Active + Off-shelf/Inactive
+      { filterType: 4, forcedStatus: 'under_review' }, // Not yet published / Under Review
+      { filterType: 5, forcedStatus: 'inactive' } // Draft / Inactive
+    ];
+
+    for (const qf of queryFilters) {
+      diagnostics.endpointsChecked.push(`bg.local.goods.list.query:${qf.filterType}`);
+      const res = await callTemuEuApi(appKey, appSecret, accessToken, 'bg.local.goods.list.query', {
+        pageNo: 1,
+        pageSize: 100,
+        goodsStatusFilterType: qf.filterType
+      });
+
+      if (!res.ok) {
+        diagnostics.errors.push({
+          endpoint: `bg.local.goods.list.query:${qf.filterType}`,
+          errorCode: res.errorCode,
+          errorMsg: res.errorMsg
+        });
+        if ([5000003, 3000003, 3000011, 3000014, 3000015].includes(Number(res.errorCode))) {
+          break;
+        }
+        continue;
+      }
+
+      diagnostics.goodsApiAvailable = true;
+      const payload = res.result || {};
+      const rawList =
+        payload.goodsList ||
+        payload.goods_list ||
+        payload.data?.goodsList ||
+        payload.list ||
+        (Array.isArray(payload) ? payload : []);
+
+      if (Array.isArray(rawList) && rawList.length > 0) {
+        for (const g of rawList) {
+          // For filterType 1, check goodsStatus / skuStatus carefully: 2/3/off_sale -> inactive
+          let inferred = qf.forcedStatus;
+          if (qf.filterType === 1) {
+            const gs = String(g.goodsStatus ?? g.saleStatus ?? '').toLowerCase();
+            if (gs === '2' || gs === '3' || gs === '4' || gs.includes('off') || gs.includes('inact') || g.isOnSale === false) {
+              inferred = 'inactive';
+            }
+          }
+          addMappedItems(mapTemuGoodsRecord(g, integration, inferred, 'bg.local.goods.list.query'));
+        }
+      }
+    }
   }
 
-  return { listings, diagnostics };
+  // 3. Official Temu Compliance Goods List API: bg.local.compliance.goods.list.query
+  // Captures Rejected (6), Action Required (4), To be updated (7), To be reviewed (2), Reviewing (3)
+  diagnostics.endpointsChecked.push('bg.local.compliance.goods.list.query');
+  const compRes = await callTemuEuApi(appKey, appSecret, accessToken, 'bg.local.compliance.goods.list.query', {
+    pageNo: 1,
+    pageSize: 100
+  });
+
+  if (compRes.ok && compRes.result) {
+    diagnostics.complianceApiAvailable = true;
+    const payload = compRes.result;
+    const compList =
+      payload.goodsList ||
+      payload.itemList ||
+      payload.complianceList ||
+      payload.data?.goodsList ||
+      payload.list ||
+      (Array.isArray(payload) ? payload : []);
+
+    if (Array.isArray(compList)) {
+      for (const c of compList) {
+        const goodsId = String(c.goodsId || c.goods_id || c.productId || '').trim();
+        if (!goodsId) continue;
+
+        const cStatusNum = Number(c.status ?? c.complianceStatus ?? c.auditStatus ?? 0);
+        // Official Temu compliance statusList mapping:
+        // 1=Not submitted, 2=To be reviewed, 3=Reviewing, 4=Action required, 5=Approved, 6=Rejected, 7=To be updated
+        if (cStatusNum === 5) continue; // Approved -> leave existing active/inactive status intact
+
+        let mappedStatus = 'under_review';
+        if (cStatusNum === 6) mappedStatus = 'rejected';
+        else if (cStatusNum === 4 || cStatusNum === 7) mappedStatus = 'suspended';
+        else if (cStatusNum === 1) mappedStatus = 'inactive';
+        else if (cStatusNum === 2 || cStatusNum === 3) mappedStatus = 'under_review';
+
+        const reason = String(
+          c.rejectReason ||
+            c.rejectionReason ||
+            c.failReason ||
+            c.violationReason ||
+            c.reason ||
+            (cStatusNum === 6
+              ? 'Compliance rejected on Temu EU'
+              : cStatusNum === 4
+                ? 'Compliance action required on Temu EU'
+                : cStatusNum === 7
+                  ? 'Compliance documents require update'
+                  : 'Compliance review pending')
+        ).trim();
+
+        const country =
+          (c.siteId && TEMU_SITE_ID_TO_COUNTRY[Number(c.siteId)]) ||
+          resolveCountryFromSiteOrText(0, c.country || integration.region || 'DE');
+        const k = `${country}|${goodsId}`;
+        const existingItem = listingsByKey.get(k);
+        if (existingItem) {
+          existingItem.status = mappedStatus;
+          existingItem.rejectionReason = reason;
+          existingItem.violationCategory = 'Temu EU Compliance';
+          existingItem.sourceApi = 'bg.local.compliance.goods.list.query';
+        } else {
+          listingsByKey.set(k, {
+            marketplace: 'Temu',
+            shopName: shopName || '',
+            siteId: Number(c.siteId || integration.siteId || 0),
+            country,
+            productId: goodsId,
+            sku: String(c.skuId || c.outSkuSn || goodsId),
+            title: String(c.goodsName || c.title || `Temu Product ${goodsId}`),
+            status: mappedStatus,
+            rejectionReason: reason,
+            violationCategory: 'Temu EU Compliance',
+            sourceApi: 'bg.local.compliance.goods.list.query',
+            authoritativeStatus: true
+          });
+        }
+      }
+    }
+  } else if (!compRes.ok) {
+    diagnostics.errors.push({
+      endpoint: 'bg.local.compliance.goods.list.query',
+      errorCode: compRes.errorCode,
+      errorMsg: compRes.errorMsg
+    });
+  }
+
+  const finalListings = Array.from(listingsByKey.values());
+  for (const item of finalListings) {
+    if (diagnostics.countsByBucket[item.status] !== undefined) {
+      diagnostics.countsByBucket[item.status]++;
+    }
+  }
+  diagnostics.liveItemsFound = finalListings.length;
+
+  return { listings: finalListings, diagnostics };
 }
 
 /**
@@ -441,6 +769,9 @@ async function syncUserEuListings(user) {
 
   // 1. Live Temu Goods & Compliance API across all connected Temu stores (batched in parallel for speed)
   const storeBatchSize = 6;
+  const countriesWithLiveGoods = new Set();
+  const liveSkusByCountry = new Map();
+
   for (let i = 0; i < integrations.length; i += storeBatchSize) {
     const batch = integrations.slice(i, i + storeBatchSize);
     const batchResults = await Promise.allSettled(batch.map((integ) => fetchLiveTemuEuGoods(integ)));
@@ -454,6 +785,12 @@ async function syncUserEuListings(user) {
       const { listings, diagnostics } = settled.value;
       apiDiagnostics.push(diagnostics);
       for (const item of listings) {
+        countriesWithLiveGoods.add(item.country);
+        if (!liveSkusByCountry.has(item.country)) liveSkusByCountry.set(item.country, new Set());
+        if (item.sku) liveSkusByCountry.get(item.country).add(String(item.sku).trim());
+        for (const sk of item.allSkus || []) {
+          liveSkusByCountry.get(item.country).add(String(sk).trim());
+        }
         const res = await upsertEuListing(user, item, `Temu API (${integ.shopName || 'Store'})`);
         if (res.created) created++;
         if (res.updated) updated++;
@@ -462,7 +799,18 @@ async function syncUserEuListings(user) {
     }
   }
 
+  // Clean up any stale 'order_catalog' placeholder rows for countries where live Temu Goods API returned authoritative listings
+  if (countriesWithLiveGoods.size > 0) {
+    await EuListing.deleteMany({
+      user: user._id,
+      marketplace: 'Temu',
+      sourceApi: 'order_catalog',
+      country: { $in: Array.from(countriesWithLiveGoods) }
+    }).catch(() => {});
+  }
+
   // 2. Real EU Country × Product Catalog Discovery from seller's TemuOrder history
+  // Only fills countries that did NOT return live Temu Goods API items (so live Inactive/Rejected/Suspended statuses stay authoritative!)
   const orderGroups = await TemuOrder.aggregate([
     { $match: { user: user._id } },
     { $sort: { createdAt: -1 } },
@@ -499,6 +847,8 @@ async function syncUserEuListings(user) {
   for (const grp of orderGroups) {
     const country = String(grp._id.country || 'DE').toUpperCase();
     if (!knownEuCodes.has(country)) continue;
+    // Skip Temu order_catalog fallback for countries already populated by live Temu Goods API!
+    if ((grp.source || 'Temu') === 'Temu' && countriesWithLiveGoods.has(country)) continue;
 
     const sku = String(grp._id.sku || '').trim();
     const title = String(grp._id.articleName || '').trim();
@@ -778,5 +1128,7 @@ module.exports = {
   upsertEuListing,
   syncUserEuListings,
   generateDailyReport,
-  startEuComplianceBackgroundMonitor
+  startEuComplianceBackgroundMonitor,
+  fetchLiveTemuEuGoods,
+  callTemuEuApi
 };
