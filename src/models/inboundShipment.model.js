@@ -12,6 +12,10 @@ const inboundShipmentSchema = new mongoose.Schema(
       type: String,
       default: ''
     },
+    shipperInventoryReceivedDate: {
+      type: String,
+      default: ''
+    },
     departureDate: {
       type: String,
       default: ''

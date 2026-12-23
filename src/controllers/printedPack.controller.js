@@ -366,6 +366,7 @@ exports.createInboundShipment = catchAsync(async (req, res, next) => {
   const shipment = await InboundShipment.create({
     user: userId,
     inventoryOrderDate: body.inventoryOrderDate || '',
+    shipperInventoryReceivedDate: body.shipperInventoryReceivedDate || '',
     departureDate: body.departureDate || '',
     estDeliveryDate: body.estDeliveryDate || '',
     supplier: body.supplier || '',
@@ -398,7 +399,7 @@ exports.updateInboundShipment = catchAsync(async (req, res, next) => {
     return next(new AppError('Invalid shipment ID.', 400));
   }
   const allowed = [
-    'inventoryOrderDate', 'departureDate', 'estDeliveryDate', 'supplier',
+    'inventoryOrderDate', 'shipperInventoryReceivedDate', 'departureDate', 'estDeliveryDate', 'supplier',
     'orderedProductName', 'units', 'individualProductName', 'productUnits',
     'cartons', 'status', 'trackingProvider', 'trackingWeblink',
     'trackingNumber', 'upsTrackingNumber', 'notes'
