@@ -1328,24 +1328,110 @@ const ISO_TO_TEMU_REGION_ID = Object.entries(TEMU_SITE_ID_TO_COUNTRY).reduce((ac
   return acc;
 }, {});
 
-const resolvePacketaCarrierIds = async (appKey, appSecret, accessToken, countryCode) => {
+// Geographic Temu regionId values embedded in PO-<regionId>-... order numbers (used by bg.logistics.companies.get)
+const ISO_TO_TEMU_GEO_REGION_ID = {
+  ES: 186,
+  EE: 64,
+  CY: 52,
+  DE: 76,
+  FR: 70,
+  IT: 99,
+  PL: 162,
+  PT: 163,
+  NL: 144,
+  BE: 19,
+  AT: 14,
+  CZ: 53,
+  SK: 183,
+  HU: 92,
+  RO: 167,
+  BG: 32,
+  GR: 79,
+  HR: 50,
+  SI: 184,
+  LV: 112,
+  LT: 117,
+  FI: 69,
+  SE: 191,
+  DK: 55,
+  IE: 96,
+  LU: 118,
+  MT: 126,
+  CH: 192,
+  GB: 207
+};
+
+const extractTemuRegionIdFromOrderSn = (orderSn, countryCode = '') => {
+  const m = String(orderSn || '').trim().match(/^(?:PO-)?0*(\d{1,3})-/i);
+  if (m && m[1]) {
+    const parsed = Number(m[1]);
+    if (parsed > 0) return parsed;
+  }
+  const iso = String(countryCode || '').toUpperCase().trim();
+  return ISO_TO_TEMU_GEO_REGION_ID[iso] || ISO_TO_TEMU_REGION_ID[iso] || null;
+};
+
+const regionalCarriersCache = new Map();
+
+const extractCarrierListFromResponse = (res) => {
+  if (!res) return [];
+  if (Array.isArray(res)) return res;
+  const list =
+    res.logisticsCompanyList ||
+    res.logisticCompanyList ||
+    res.logisticsServiceProviderList ||
+    res.companyList ||
+    res.carrierList ||
+    res.carrierDTOList ||
+    res.list ||
+    res.data;
+  return Array.isArray(list) ? list : [];
+};
+
+const fetchRegionalTemuCarriers = async (appKey, appSecret, accessToken, regionId) => {
+  const rid = Number(regionId || 0);
+  if (!rid) return [];
+  const cacheKey = `${appKey}:${rid}`;
+  const cached = regionalCarriersCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 3600000 && cached.list.length > 0) {
+    return cached.list;
+  }
+  try {
+    const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId: rid });
+    const regList = extractCarrierListFromResponse(regRes);
+    if (regList.length > 0) {
+      regionalCarriersCache.set(cacheKey, { list: regList, ts: Date.now() });
+      return regList;
+    }
+  } catch (_) {}
+  return [];
+};
+
+const resolvePacketaCarrierIds = async (appKey, appSecret, accessToken, countryCode, orderRegionId = null) => {
   const ids = [998264724]; // Official EU Packeta carrier ID on Temu
   try {
     const candidates = [];
+    const regionIdsToTry = [
+      Number(orderRegionId || 0),
+      ISO_TO_TEMU_GEO_REGION_ID[String(countryCode || '').toUpperCase()] || 0,
+      ISO_TO_TEMU_REGION_ID[String(countryCode || '').toUpperCase()] || 0
+    ].filter((v, idx, arr) => v > 0 && arr.indexOf(v) === idx);
+
+    for (const rid of regionIdsToTry) {
+      const regList = await fetchRegionalTemuCarriers(appKey, appSecret, accessToken, rid);
+      if (regList.length > 0) {
+        candidates.push(...regList);
+        break;
+      }
+    }
+
     const globalList = await fetchTemuLogisticsCarriers(appKey, appSecret, accessToken);
     if (Array.isArray(globalList)) candidates.push(...globalList);
 
-    const regionId = ISO_TO_TEMU_REGION_ID[String(countryCode || '').toUpperCase()];
-    if (regionId) {
-      const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId });
-      const regList = regRes?.logisticCompanyList || regRes?.logisticsCompanyList || regRes?.companyList || regRes?.carrierList || regRes?.carrierDTOList || (Array.isArray(regRes) ? regRes : []);
-      if (Array.isArray(regList)) candidates.push(...regList);
-    }
-
     for (const c of candidates) {
-      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.name || '').toLowerCase();
+      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.shippingCompanyName || c.name || '').toLowerCase();
       if (name.includes('packeta') || name.includes('zasilkovna') || name.includes('zásilkovna')) {
-        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.id || 0);
+        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.shippingCompanyId || c.id || 0);
         if (cid > 0 && !ids.includes(cid)) {
           ids.push(cid);
         }
@@ -1355,23 +1441,31 @@ const resolvePacketaCarrierIds = async (appKey, appSecret, accessToken, countryC
   return ids;
 };
 
-const resolveOmnivaCarrierIds = async (appKey, appSecret, accessToken, countryCode = 'EE') => {
+const resolveOmnivaCarrierIds = async (appKey, appSecret, accessToken, countryCode = 'EE', orderRegionId = null) => {
   const ids = [];
   try {
     const candidates = [];
-    const regionId = ISO_TO_TEMU_REGION_ID[String(countryCode || 'EE').toUpperCase()];
-    if (regionId) {
-      const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId });
-      const regList = regRes?.logisticCompanyList || regRes?.logisticsCompanyList || regRes?.companyList || regRes?.carrierList || regRes?.carrierDTOList || (Array.isArray(regRes) ? regRes : []);
-      if (Array.isArray(regList)) candidates.push(...regList);
+    const regionIdsToTry = [
+      Number(orderRegionId || 0),
+      ISO_TO_TEMU_GEO_REGION_ID[String(countryCode || 'EE').toUpperCase()] || 0,
+      ISO_TO_TEMU_REGION_ID[String(countryCode || 'EE').toUpperCase()] || 0
+    ].filter((v, idx, arr) => v > 0 && arr.indexOf(v) === idx);
+
+    for (const rid of regionIdsToTry) {
+      const regList = await fetchRegionalTemuCarriers(appKey, appSecret, accessToken, rid);
+      if (regList.length > 0) {
+        candidates.push(...regList);
+        break;
+      }
     }
+
     const globalList = await fetchTemuLogisticsCarriers(appKey, appSecret, accessToken);
     if (Array.isArray(globalList)) candidates.push(...globalList);
 
     for (const c of candidates) {
-      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.name || '').toLowerCase();
+      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.shippingCompanyName || c.name || '').toLowerCase();
       if (name.includes('omniva')) {
-        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.id || 0);
+        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.shippingCompanyId || c.id || 0);
         if (cid > 0 && !ids.includes(cid)) {
           ids.push(cid);
         }
@@ -1381,24 +1475,32 @@ const resolveOmnivaCarrierIds = async (appKey, appSecret, accessToken, countryCo
   return ids;
 };
 
-const resolveCorreosCarrierIds = async (appKey, appSecret, accessToken, countryCode = 'ES') => {
+const resolveCorreosCarrierIds = async (appKey, appSecret, accessToken, countryCode = 'ES', orderRegionId = null) => {
   const primaryIds = [];
   const fallbackIds = [];
   try {
     const candidates = [];
-    const regionId = ISO_TO_TEMU_REGION_ID[String(countryCode || 'ES').toUpperCase()];
-    if (regionId) {
-      const regRes = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.logistics.companies.get', { regionId });
-      const regList = regRes?.logisticCompanyList || regRes?.logisticsCompanyList || regRes?.companyList || regRes?.carrierList || regRes?.carrierDTOList || (Array.isArray(regRes) ? regRes : []);
-      if (Array.isArray(regList)) candidates.push(...regList);
+    const regionIdsToTry = [
+      Number(orderRegionId || 0),
+      ISO_TO_TEMU_GEO_REGION_ID[String(countryCode || 'ES').toUpperCase()] || 0,
+      ISO_TO_TEMU_REGION_ID[String(countryCode || 'ES').toUpperCase()] || 0
+    ].filter((v, idx, arr) => v > 0 && arr.indexOf(v) === idx);
+
+    for (const rid of regionIdsToTry) {
+      const regList = await fetchRegionalTemuCarriers(appKey, appSecret, accessToken, rid);
+      if (regList.length > 0) {
+        candidates.push(...regList);
+        break;
+      }
     }
+
     const globalList = await fetchTemuLogisticsCarriers(appKey, appSecret, accessToken);
     if (Array.isArray(globalList)) candidates.push(...globalList);
 
     for (const c of candidates) {
-      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.name || '').trim().toLowerCase();
+      const name = String(c.logisticsServiceProviderName || c.carrierName || c.companyName || c.shippingCompanyName || c.name || '').trim().toLowerCase();
       if (name.includes('correos')) {
-        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.id || 0);
+        const cid = Number(c.logisticsServiceProviderId || c.carrierId || c.companyId || c.shippingCompanyId || c.id || 0);
         if (cid > 0) {
           // Prioritize standard Correos (ES Correos HD) over Correos Express
           if (!name.includes('express') && !primaryIds.includes(cid)) {
@@ -1542,31 +1644,57 @@ const uploadTrackingToTemu = async (user, order) => {
     currentCarrierName = "Packeta";
   }
 
-  // Candidate order SNs
+  // Candidate order SNs & geographic Temu regionId (e.g. PO-186-... -> 186 for Spain, PO-064-... -> 64 for Estonia)
   const parentOrderSn = order.orderNum || order.temuOrderId;
   const cleanParentSn = parentOrderSn ? parentOrderSn.replace(/^PO-/i, '') : '';
   const fullParentSn = parentOrderSn.startsWith('PO-') ? parentOrderSn : `PO-${cleanParentSn}`;
   const childOrderSn = order.temuOrderId || cleanParentSn;
+  const derivedOrderRegionId = extractTemuRegionIdFromOrderSn(fullParentSn, countryCode);
+
+  // Prioritize integrations matching the order's country first, then unmapped shops, then remaining shops
+  const orderedIntegrations = [...integrations].sort((a, b) => {
+    const aReg = String(a.region || '').toUpperCase().trim();
+    const bReg = String(b.region || '').toUpperCase().trim();
+    const aScore = aReg === countryCode ? 0 : (!aReg ? 1 : 2);
+    const bScore = bReg === countryCode ? 0 : (!bReg ? 1 : 2);
+    return aScore - bScore;
+  });
 
   const defaultWarehouseId = 'WH-05108668825741232';
   let uploadedSuccessfully = false;
   let uploadAction = 'failed';
   let usedCarrierId = currentCarrierId;
+  let matchedShopName = '';
+  let resolvedOrderRegionId = derivedOrderRegionId;
+  let lastTriedCarrierIds = [];
 
-  for (const integration of integrations) {
+  for (const integration of orderedIntegrations) {
     const { appKey, appSecret, accessToken, shopName } = integration;
 
     // 1. Try to fetch official order items from Temu detail API
     let orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn: fullParentSn });
     if (!orderDetail) {
-      orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn: cleanParentSn });
+      orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.shippinginfo.v2.get', { parentOrderSn: fullParentSn });
+    }
+    // On multi-shop accounts, if neither order detail nor shippinginfo exists on this shop, skip immediately!
+    if (!orderDetail && orderedIntegrations.length > 1) {
+      continue;
     }
     if (!orderDetail) {
-      orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.shippinginfo.v2.get', { parentOrderSn: fullParentSn });
+      orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn: cleanParentSn });
     }
     if (!orderDetail) {
       orderDetail = await callTemuRouterRaw(appKey, appSecret, accessToken, 'bg.order.shippinginfo.v2.get', { parentOrderSn: cleanParentSn });
     }
+
+    matchedShopName = shopName || appKey;
+    const detailRegionId = Number(
+      orderDetail?.regionId1 ||
+      orderDetail?.parentOrderMap?.regionId ||
+      orderDetail?.regionId ||
+      0
+    );
+    resolvedOrderRegionId = detailRegionId || derivedOrderRegionId;
 
     // Determine warehouse ID for this store
     let warehouseId = defaultWarehouseId;
@@ -1581,8 +1709,15 @@ const uploadTrackingToTemu = async (user, order) => {
 
     // Build orderSendInfoList
     let orderSendInfoList = [];
-    if (orderDetail && Array.isArray(orderDetail.orderList) && orderDetail.orderList.length > 0) {
-      orderSendInfoList = orderDetail.orderList.map(item => ({
+    const detailOrderItems =
+      (Array.isArray(orderDetail?.orderList) && orderDetail.orderList.length > 0)
+        ? orderDetail.orderList
+        : (Array.isArray(orderDetail?.parentOrderMap?.orderList) && orderDetail.parentOrderMap.orderList.length > 0
+            ? orderDetail.parentOrderMap.orderList
+            : []);
+
+    if (detailOrderItems.length > 0) {
+      orderSendInfoList = detailOrderItems.map(item => ({
         parentOrderSn: fullParentSn,
         orderSn: item.orderSn || item.order_sn || childOrderSn,
         goodsId: Number(item.goodsId || item.goods_id || 0),
@@ -1601,17 +1736,18 @@ const uploadTrackingToTemu = async (user, order) => {
       }));
     }
 
-    // Build candidate carrier IDs (for Estonia Omniva -> Omniva IDs; Spain Correos -> Correos IDs; other Packeta -> Packeta IDs)
+    // Build candidate carrier IDs using the order's real Temu regionId (e.g. 186 for Spain, 64 for Estonia)
     let candidateCarrierIds = [currentCarrierId];
     if (useEstoniaOmniva) {
-      const omnivaIds = await resolveOmnivaCarrierIds(appKey, appSecret, accessToken, 'EE');
+      const omnivaIds = await resolveOmnivaCarrierIds(appKey, appSecret, accessToken, 'EE', resolvedOrderRegionId);
       candidateCarrierIds = omnivaIds.length > 0 ? omnivaIds : [null];
     } else if (useSpainCorreos) {
-      const correosIds = await resolveCorreosCarrierIds(appKey, appSecret, accessToken, 'ES');
+      const correosIds = await resolveCorreosCarrierIds(appKey, appSecret, accessToken, 'ES', resolvedOrderRegionId);
       candidateCarrierIds = correosIds.length > 0 ? correosIds : [null];
     } else if (isPacketa) {
-      candidateCarrierIds = await resolvePacketaCarrierIds(appKey, appSecret, accessToken, countryCode);
+      candidateCarrierIds = await resolvePacketaCarrierIds(appKey, appSecret, accessToken, countryCode, resolvedOrderRegionId);
     }
+    lastTriedCarrierIds = candidateCarrierIds;
 
     let result = null;
 
@@ -1818,7 +1954,10 @@ const uploadTrackingToTemu = async (user, order) => {
     action: uploadAction,
     carrierName: currentCarrierName,
     carrierId: usedCarrierId,
-    submittedTracking: trackingToSubmit
+    submittedTracking: trackingToSubmit,
+    orderRegionId: resolvedOrderRegionId,
+    matchedShop: matchedShopName,
+    triedCarrierIds: lastTriedCarrierIds
   };
 };
 
@@ -1982,5 +2121,7 @@ exports.calculateTemuPackageInfo = calculateTemuPackageInfo;
 exports.submitTemuReturnResolution = submitTemuReturnResolution;
 exports.callTemuRouterRaw = callTemuRouterRaw;
 exports.TEMU_SITE_ID_TO_COUNTRY = TEMU_SITE_ID_TO_COUNTRY;
+exports.fetchRegionalTemuCarriers = fetchRegionalTemuCarriers;
+exports.extractTemuRegionIdFromOrderSn = extractTemuRegionIdFromOrderSn;
 
 

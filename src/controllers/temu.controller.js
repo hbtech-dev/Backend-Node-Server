@@ -160,8 +160,12 @@ exports.getTemuCarriers = catchAsync(async (req, res, next) => {
     });
   }
 
-  const integration = integrations[0];
-  const carriers = await temuSyncService.fetchTemuLogisticsCarriers(integration.appKey, integration.appSecret, integration.accessToken);
+  const targetRegion = String(req.query.region || '').toUpperCase().trim();
+  const integration = (targetRegion ? integrations.find((i) => String(i.region || '').toUpperCase() === targetRegion) : null) || integrations[0];
+  const requestedRegionId = Number(req.query.regionId || 0);
+  const carriers = requestedRegionId > 0
+    ? await temuSyncService.fetchRegionalTemuCarriers(integration.appKey, integration.appSecret, integration.accessToken, requestedRegionId)
+    : await temuSyncService.fetchTemuLogisticsCarriers(integration.appKey, integration.appSecret, integration.accessToken);
 
   res.status(200).json({
     status: 'success',
@@ -2518,7 +2522,7 @@ exports.debugTemuOrder = catchAsync(async (req, res, next) => {
     return res.status(404).json({ status: "error", message: `Order ${rawOrderSn} not found in database` });
   }
 
-  await temuSyncService.uploadTrackingToTemu(user, order);
+  const uploadResult = await temuSyncService.uploadTrackingToTemu(user, order);
   const refreshed = await TemuOrder.findById(order._id);
 
   res.status(200).json({
@@ -2526,8 +2530,11 @@ exports.debugTemuOrder = catchAsync(async (req, res, next) => {
     orderNum: refreshed.orderNum,
     temuOrderId: refreshed.temuOrderId,
     tracking: refreshed.tracking,
+    externalTrackingCode: refreshed.externalTrackingCode,
+    temuCourierName: refreshed.temuCourierName,
     trackingUploadedToTemu: refreshed.trackingUploadedToTemu,
-    trackingUploadedAt: refreshed.trackingUploadedAt
+    trackingUploadedAt: refreshed.trackingUploadedAt,
+    uploadResult
   });
 });
 
