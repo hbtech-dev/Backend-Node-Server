@@ -219,11 +219,12 @@ async function triggerListingAlert(user, listing, fromStatus, toStatus, reason =
  * Upsert a single EU listing, track status transition history, and fire instant
  * notifications whenever a listing becomes Suspended, Rejected, or Inactive.
  */
-async function upsertEuListing(user, data, actor = 'Temu Sync') {
+async function upsertEuListing(user, data, actor = 'Temu Sync', options = {}) {
+  const { deferAlerts = false } = options;
   const country = resolveCountryFromSiteOrText(data.siteId, data.country);
   const marketplace = data.marketplace || 'Temu';
   const productId = String(data.productId || data.sku || '').trim();
-  if (!productId) return { created: false, updated: false, alerted: false, listing: null };
+  if (!productId) return { created: false, updated: false, alerted: false, alertCandidate: null, listing: null };
 
   const newStatus = normalizeListingStatus(data.status, Boolean(data.isViolation));
   const incomingReason = String(data.rejectionReason || '').trim();
@@ -288,21 +289,27 @@ async function upsertEuListing(user, data, actor = 'Temu Sync') {
     });
 
     let alerted = false;
+    let alertCandidate = null;
     if (ALERT_TRIGGER_STATUSES.has(newStatus)) {
-      alerted = await triggerListingAlert(user, createdDoc, '', newStatus, incomingReason);
-      if (alerted) {
-        createdDoc.lastAlertSentAt = new Date();
-        await createdDoc.save().catch(() => {});
+      if (deferAlerts) {
+        alertCandidate = { listing: createdDoc, fromStatus: '', toStatus: newStatus, reason: incomingReason };
+      } else {
+        alerted = await triggerListingAlert(user, createdDoc, '', newStatus, incomingReason);
+        if (alerted) {
+          createdDoc.lastAlertSentAt = new Date();
+          await createdDoc.save().catch(() => {});
+        }
       }
     }
 
-    return { created: true, updated: false, alerted, listing: createdDoc };
+    return { created: true, updated: false, alerted, alertCandidate, listing: createdDoc };
   }
 
   // Existing listing: only overwrite status when authoritative live API reports it (not order catalog fallback!)
   const prevStatus = existing.status;
   let statusChanged = false;
   let alerted = false;
+  let alertCandidate = null;
 
   if (data.authoritativeStatus && newStatus !== prevStatus) {
     existing.previousStatus = prevStatus;
@@ -319,8 +326,12 @@ async function upsertEuListing(user, data, actor = 'Temu Sync') {
     });
 
     if (ALERT_TRIGGER_STATUSES.has(newStatus)) {
-      alerted = await triggerListingAlert(user, existing, prevStatus, newStatus, incomingReason);
-      if (alerted) existing.lastAlertSentAt = new Date();
+      if (deferAlerts) {
+        alertCandidate = { listing: existing, fromStatus: prevStatus, toStatus: newStatus, reason: incomingReason };
+      } else {
+        alerted = await triggerListingAlert(user, existing, prevStatus, newStatus, incomingReason);
+        if (alerted) existing.lastAlertSentAt = new Date();
+      }
     }
   }
 
@@ -376,7 +387,76 @@ async function upsertEuListing(user, data, actor = 'Temu Sync') {
   existing.lastSyncedAt = new Date();
   await existing.save();
 
-  return { created: false, updated: true, statusChanged, alerted, listing: existing };
+  return { created: false, updated: true, statusChanged, alerted, alertCandidate, listing: existing };
+}
+
+/**
+ * Inspect a Temu EU compliance record from bg.local.compliance.goods.list.query.
+ * Compliance statuses live inside sub-arrays (gpsrInfoList, extraTemplateInfoList,
+ * repInfoList, actualPhotoList, certificateInfoList) where:
+ *   1 = Not submitted / optional (IGNORE!)
+ *   2 = To be reviewed
+ *   3 = Reviewing
+ *   4 = Action required
+ *   5 = Approved (IGNORE!)
+ *   6 = Rejected
+ *   7 = To be updated
+ */
+function extractComplianceFindings(c) {
+  const sections = [
+    { key: 'gpsrInfoList', label: 'GPSR' },
+    { key: 'certificateInfoList', label: 'Certificate' },
+    { key: 'certInfoList', label: 'Certificate' },
+    { key: 'extraTemplateInfoList', label: 'Compliance Template' },
+    { key: 'repInfoList', label: 'EU Responsible Rep' },
+    { key: 'actualPhotoList', label: 'Product Photo' },
+    { key: 'complianceInfoList', label: 'Compliance' }
+  ];
+
+  const rejectedSections = new Set();
+  const actionSections = new Set();
+  const reviewSections = new Set();
+
+  for (const sec of sections) {
+    const arr = c[sec.key];
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      const st = Number(item?.status ?? item?.auditStatus ?? 0);
+      if (st === 6) rejectedSections.add(sec.label);
+      else if (st === 4 || st === 7) actionSections.add(sec.label);
+      else if (st === 2 || st === 3) reviewSections.add(sec.label);
+    }
+  }
+
+  // Also check explicit top-level status ONLY if present & non-zero
+  const topSt = Number(c.status ?? c.complianceStatus ?? c.auditStatus ?? 0);
+  if (topSt === 6) rejectedSections.add('Compliance');
+  else if (topSt === 4 || topSt === 7) actionSections.add('Compliance');
+  else if (topSt === 2 || topSt === 3) reviewSections.add('Compliance');
+
+  const explicitReason = String(
+    c.rejectReason || c.rejectionReason || c.failReason || c.violationReason || c.reason || ''
+  ).trim();
+
+  if (rejectedSections.size > 0) {
+    return {
+      status: 'rejected',
+      reason: explicitReason || `Temu EU Compliance Rejected (${Array.from(rejectedSections).join(', ')})`
+    };
+  }
+  if (actionSections.size > 0) {
+    return {
+      status: 'suspended',
+      reason: explicitReason || `Temu EU Compliance Action Required (${Array.from(actionSections).join(', ')})`
+    };
+  }
+  if (reviewSections.size > 0) {
+    return {
+      status: 'under_review',
+      reason: explicitReason || `Temu EU Compliance Under Review (${Array.from(reviewSections).join(', ')})`
+    };
+  }
+  return null;
 }
 
 /**
@@ -391,11 +471,20 @@ function mapTemuGoodsRecord(g, integration, forcedStatus = null, sourceApi = 'te
     ? rawSkus.map((sk) => {
         const skStock = Number(sk.quantity ?? sk.stock ?? sk.skuQuantity ?? sk.availableQuantity ?? 0);
         const skRawStatus = sk.status ?? sk.skuStatus ?? sk.saleStatus ?? g.goodsStatus ?? g.status;
+        const specNames = Array.isArray(sk.specList)
+          ? sk.specList.map((sp) => String(sp.specName || sp.specValue || '').trim()).filter(Boolean)
+          : [];
+        const variationName = specNames.length > 0
+          ? specNames.join(' / ')
+          : String(sk.specName || sk.variationName || sk.skuName || sk.spec || 'Standard').trim();
+        const packSize =
+          String(sk.packSize || sk.specValue || '').trim() ||
+          (variationName.match(/(\d+\s*(?:pack|packung|pcs|capsules|gummies|softgels|tablets|ml|g|stück))/i)?.[1] || '');
         return {
           skuId: String(sk.skuId || sk.sku_id || '').trim(),
           skuCode: String(sk.outSkuSn || sk.skuSn || sk.skuCode || sk.skuId || '').trim(),
-          variationName: String(sk.specName || sk.variationName || sk.skuName || sk.spec || 'Standard').trim(),
-          packSize: String(sk.packSize || sk.specValue || '').trim(),
+          variationName,
+          packSize,
           price: Number(sk.price || sk.salePrice || sk.skuPrice || g.price || 0),
           stock: Number.isFinite(skStock) ? skStock : 0,
           status: forcedStatus || normalizeListingStatus(skRawStatus)
@@ -463,16 +552,19 @@ function mapTemuGoodsRecord(g, integration, forcedStatus = null, sourceApi = 'te
     resolvedStatus = 'inactive';
   }
 
-  // Resolve target EU country: prefer Temu siteId if present, else the shop's mapped region (e.g. DE, ES, FR...)
+  // Resolve target EU country: ALWAYS prefer the shop's mapped region (derived from its actual regional orders),
+  // falling back to siteId/g.country only if integration.region is not set.
   const shopRegion = String(integration.region || '').toUpperCase().trim();
+  const hasValidShopRegion = /^[A-Z]{2}$/.test(shopRegion);
   const siteIds = Array.isArray(g.siteIdList) && g.siteIdList.length > 0
     ? g.siteIdList
     : [g.siteId || g.site_id || integration.siteId || 0];
 
   return siteIds.map((sid) => {
-    const resolvedCountry =
-      (sid && TEMU_SITE_ID_TO_COUNTRY[Number(sid)]) ||
-      resolveCountryFromSiteOrText(0, g.country || g.region || shopRegion || 'DE');
+    const resolvedCountry = hasValidShopRegion
+      ? shopRegion
+      : ((sid && TEMU_SITE_ID_TO_COUNTRY[Number(sid)]) ||
+         resolveCountryFromSiteOrText(0, g.country || g.region || 'DE'));
     return {
       marketplace: 'Temu',
       shopName: integration.shopName || '',
@@ -653,13 +745,29 @@ async function fetchLiveTemuEuGoods(integration) {
 
   // 3. Official Temu Compliance Goods List API: bg.local.compliance.goods.list.query
   // Captures Rejected (6), Action Required (4), To be updated (7), To be reviewed (2), Reviewing (3)
+  // inside gpsrInfoList / certificateInfoList / extraTemplateInfoList / repInfoList / actualPhotoList.
+  // Ignores 1 (Not submitted optional templates) and 5 (Approved) so Active & Inactive items stay accurate!
   diagnostics.endpointsChecked.push('bg.local.compliance.goods.list.query');
-  const compRes = await callTemuEuApi(appKey, appSecret, accessToken, 'bg.local.compliance.goods.list.query', {
-    pageNo: 1,
-    pageSize: 100
-  });
+  const shopRegionUpper = String(integration.region || '').toUpperCase().trim();
+  const hasShopRegion = /^[A-Z]{2}$/.test(shopRegionUpper);
 
-  if (compRes.ok && compRes.result) {
+  for (let compPage = 1; compPage <= 3; compPage++) {
+    const compRes = await callTemuEuApi(appKey, appSecret, accessToken, 'bg.local.compliance.goods.list.query', {
+      pageNo: compPage,
+      pageSize: 100
+    });
+
+    if (!compRes.ok || !compRes.result) {
+      if (compPage === 1 && !compRes.ok) {
+        diagnostics.errors.push({
+          endpoint: 'bg.local.compliance.goods.list.query',
+          errorCode: compRes.errorCode,
+          errorMsg: compRes.errorMsg
+        });
+      }
+      break;
+    }
+
     diagnostics.complianceApiAvailable = true;
     const payload = compRes.result;
     const compList =
@@ -675,42 +783,34 @@ async function fetchLiveTemuEuGoods(integration) {
         const goodsId = String(c.goodsId || c.goods_id || c.productId || '').trim();
         if (!goodsId) continue;
 
-        const cStatusNum = Number(c.status ?? c.complianceStatus ?? c.auditStatus ?? 0);
-        // Official Temu compliance statusList mapping:
-        // 1=Not submitted, 2=To be reviewed, 3=Reviewing, 4=Action required, 5=Approved, 6=Rejected, 7=To be updated
-        if (cStatusNum === 5) continue; // Approved -> leave existing active/inactive status intact
+        const finding = extractComplianceFindings(c);
+        if (!finding) continue; // Approved (5) or optional unsubmitted (1) -> keep true active/inactive status!
 
-        let mappedStatus = 'under_review';
-        if (cStatusNum === 6) mappedStatus = 'rejected';
-        else if (cStatusNum === 4 || cStatusNum === 7) mappedStatus = 'suspended';
-        else if (cStatusNum === 1) mappedStatus = 'inactive';
-        else if (cStatusNum === 2 || cStatusNum === 3) mappedStatus = 'under_review';
-
-        const reason = String(
-          c.rejectReason ||
-            c.rejectionReason ||
-            c.failReason ||
-            c.violationReason ||
-            c.reason ||
-            (cStatusNum === 6
-              ? 'Compliance rejected on Temu EU'
-              : cStatusNum === 4
-                ? 'Compliance action required on Temu EU'
-                : cStatusNum === 7
-                  ? 'Compliance documents require update'
-                  : 'Compliance review pending')
-        ).trim();
-
-        const country =
-          (c.siteId && TEMU_SITE_ID_TO_COUNTRY[Number(c.siteId)]) ||
-          resolveCountryFromSiteOrText(0, c.country || integration.region || 'DE');
+        const country = hasShopRegion
+          ? shopRegionUpper
+          : ((c.siteId && TEMU_SITE_ID_TO_COUNTRY[Number(c.siteId)]) ||
+             resolveCountryFromSiteOrText(0, c.country || 'DE'));
         const k = `${country}|${goodsId}`;
         const existingItem = listingsByKey.get(k);
+
         if (existingItem) {
-          existingItem.status = mappedStatus;
-          existingItem.rejectionReason = reason;
-          existingItem.violationCategory = 'Temu EU Compliance';
-          existingItem.sourceApi = 'bg.local.compliance.goods.list.query';
+          // Only promote under_review from active; never downgrade inactive/rejected/suspended to under_review!
+          if (finding.status === 'rejected') {
+            existingItem.status = 'rejected';
+            existingItem.rejectionReason = finding.reason;
+            existingItem.violationCategory = 'Temu EU Compliance';
+          } else if (finding.status === 'suspended' && existingItem.status !== 'rejected') {
+            existingItem.status = 'suspended';
+            existingItem.rejectionReason = finding.reason;
+            existingItem.violationCategory = 'Temu EU Compliance';
+          } else if (finding.status === 'under_review' && existingItem.status === 'active') {
+            existingItem.status = 'under_review';
+            existingItem.rejectionReason = finding.reason;
+            existingItem.violationCategory = 'Temu EU Compliance';
+          } else if (!existingItem.rejectionReason && finding.reason) {
+            existingItem.rejectionReason = finding.reason;
+            existingItem.violationCategory = 'Temu EU Compliance';
+          }
         } else {
           listingsByKey.set(k, {
             marketplace: 'Temu',
@@ -718,10 +818,11 @@ async function fetchLiveTemuEuGoods(integration) {
             siteId: Number(c.siteId || integration.siteId || 0),
             country,
             productId: goodsId,
-            sku: String(c.skuId || c.outSkuSn || goodsId),
+            sku: String(c.outGoodsSn || c.skuId || c.outSkuSn || goodsId),
             title: String(c.goodsName || c.title || `Temu Product ${goodsId}`),
-            status: mappedStatus,
-            rejectionReason: reason,
+            productImage: String(c.thumbUrl || '').trim(),
+            status: finding.status,
+            rejectionReason: finding.reason,
             violationCategory: 'Temu EU Compliance',
             sourceApi: 'bg.local.compliance.goods.list.query',
             authoritativeStatus: true
@@ -729,12 +830,8 @@ async function fetchLiveTemuEuGoods(integration) {
         }
       }
     }
-  } else if (!compRes.ok) {
-    diagnostics.errors.push({
-      endpoint: 'bg.local.compliance.goods.list.query',
-      errorCode: compRes.errorCode,
-      errorMsg: compRes.errorMsg
-    });
+
+    if (!Array.isArray(compList) || compList.length < 100) break;
   }
 
   const finalListings = Array.from(listingsByKey.values());
@@ -771,6 +868,7 @@ async function syncUserEuListings(user) {
   const storeBatchSize = 6;
   const countriesWithLiveGoods = new Set();
   const liveSkusByCountry = new Map();
+  const pendingAlerts = [];
 
   for (let i = 0; i < integrations.length; i += storeBatchSize) {
     const batch = integrations.slice(i, i + storeBatchSize);
@@ -791,11 +889,71 @@ async function syncUserEuListings(user) {
         for (const sk of item.allSkus || []) {
           liveSkusByCountry.get(item.country).add(String(sk).trim());
         }
-        const res = await upsertEuListing(user, item, `Temu API (${integ.shopName || 'Store'})`);
+        const res = await upsertEuListing(user, item, `Temu API (${integ.shopName || 'Store'})`, { deferAlerts: true });
         if (res.created) created++;
         if (res.updated) updated++;
-        if (res.alerted) alertsTriggered++;
+        if (res.alertCandidate) pendingAlerts.push(res.alertCandidate);
       }
+    }
+  }
+
+  // Dispatch alerts cleanly: individual instant alerts for 1-3 changes, or 1 consolidated summary alert for bulk imports
+  if (pendingAlerts.length > 0 && pendingAlerts.length <= 3) {
+    for (const cand of pendingAlerts) {
+      const sent = await triggerListingAlert(user, cand.listing, cand.fromStatus, cand.toStatus, cand.reason);
+      if (sent) {
+        alertsTriggered++;
+        cand.listing.lastAlertSentAt = new Date();
+        await cand.listing.save().catch(() => {});
+      }
+    }
+  } else if (pendingAlerts.length > 3) {
+    const byStatus = { suspended: 0, rejected: 0, inactive: 0 };
+    const affectedCountries = new Set();
+    for (const cand of pendingAlerts) {
+      if (byStatus[cand.toStatus] !== undefined) byStatus[cand.toStatus]++;
+      if (cand.listing?.country) affectedCountries.add(cand.listing.country);
+    }
+    const parts = [];
+    if (byStatus.suspended > 0) parts.push(`${byStatus.suspended} Suspended`);
+    if (byStatus.rejected > 0) parts.push(`${byStatus.rejected} Rejected`);
+    if (byStatus.inactive > 0) parts.push(`${byStatus.inactive} Inactive`);
+
+    const summaryTitle = `⚠️ EU Listing Sync Alert: ${parts.join(', ')} across ${affectedCountries.size} EU market(s)`;
+    const summaryMsg = `Live Temu EU sync detected ${pendingAlerts.length} non-active listing(s): ${parts.join(', ')} across ${Array.from(affectedCountries).sort().join(', ')}. Open EU Compliance Center to review.`;
+    try {
+      await Notification.create({
+        user: user._id,
+        title: summaryTitle,
+        message: summaryMsg,
+        type: byStatus.suspended > 0 || byStatus.rejected > 0 ? 'error' : 'warning'
+      });
+      alertsTriggered = pendingAlerts.length;
+    } catch (err) {
+      console.warn('⚠️ Failed to create consolidated EU sync alert:', err.message);
+    }
+
+    const targetEmail = user.contactEmail || user.email;
+    if (targetEmail && process.env.SMTP_USER && process.env.SMTP_PASS) {
+      emailService
+        .sendEmail({
+          to: targetEmail,
+          subject: `[EderApp EU Alert] ${parts.join(', ')} listings across ${affectedCountries.size} EU markets`,
+          html: `
+            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+              <div style="background: ${byStatus.suspended > 0 || byStatus.rejected > 0 ? '#dc2626' : '#d97706'}; color: #fff; padding: 18px 22px;">
+                <h2 style="margin: 0; font-size: 18px;">⚠️ EU Listing Compliance Summary</h2>
+              </div>
+              <div style="padding: 20px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+                <p style="margin-top: 0;">${summaryMsg}</p>
+                <p style="margin-top: 18px;">
+                  <a href="https://www.ederapp.de/dashboard/eu-compliance" style="background: #4f46e5; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: bold;">Open EU Compliance Center →</a>
+                </p>
+              </div>
+            </div>
+          `
+        })
+        .catch(() => {});
     }
   }
 

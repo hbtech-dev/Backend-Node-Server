@@ -60,7 +60,7 @@ exports.getListings = catchAsync(async (req, res) => {
   }
 
   const [listings, allUserListings] = await Promise.all([
-    EuListing.find(queryFilter).sort({ updatedAt: -1, ordersCount: -1 }).limit(500).lean(),
+    EuListing.find(queryFilter).sort({ updatedAt: -1, ordersCount: -1 }).limit(2500).lean(),
     EuListing.find(baseFilter, { status: 1, country: 1, complianceIssues: 1, updatedAt: 1 }).lean()
   ]);
 
