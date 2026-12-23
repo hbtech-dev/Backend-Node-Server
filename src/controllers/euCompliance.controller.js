@@ -543,13 +543,34 @@ exports.getAlerts = catchAsync(async (req, res) => {
  * Probes 1 connected Temu shop (optional ?region=DE) and returns raw Temu Goods & Compliance diagnostics.
  */
 exports.debugProbe = catchAsync(async (req, res) => {
-  const { fetchLiveTemuEuGoods } = require('../services/euCompliance.service');
+  const { fetchLiveTemuEuGoods, callTemuEuApi } = require('../services/euCompliance.service');
   const user = await User.findById(req.user.id).lean();
   const shops = (user?.temuIntegrations || []).filter((s) => s.isConnected && s.accessToken);
   const targetRegion = String(req.query.region || '').toUpperCase();
   const shop = (targetRegion ? shops.find((s) => String(s.region || '').toUpperCase() === targetRegion) : null) || shops[0];
   if (!shop) {
     return res.status(200).json({ status: 'success', data: { message: 'No connected Temu shop found' } });
+  }
+  if (req.query.raw === '1') {
+    const [activeRes, inactiveRes, incompleteRes, draftRes, compRes] = await Promise.all([
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'ACTIVE', pageSize: 5 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'INACTIVE', pageSize: 5 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'INCOMPLETE', pageSize: 5 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'DRAFT', pageSize: 5 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'bg.local.compliance.goods.list.query', { pageNo: 1, pageSize: 5 })
+    ]);
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        shopName: shop.shopName,
+        region: shop.region,
+        activeSample: activeRes,
+        inactiveSample: inactiveRes,
+        incompleteSample: incompleteRes,
+        draftSample: draftRes,
+        complianceSample: compRes
+      }
+    });
   }
   const probe = await fetchLiveTemuEuGoods(shop);
   res.status(200).json({
