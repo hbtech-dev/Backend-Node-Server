@@ -18,6 +18,9 @@ router.get('/history', euComplianceController.getIssueHistory);
 router.get('/reports', euComplianceController.getDailyReports);
 router.post('/reports/generate', euComplianceController.triggerDailyReport);
 router.get('/alerts', euComplianceController.getAlerts);
+router.get('/email-settings', euComplianceController.getEmailSettings);
+router.put('/email-settings', euComplianceController.updateEmailSettings);
+router.post('/email-settings/test', euComplianceController.sendTestComplianceEmail);
 router.get('/debug-probe', euComplianceController.debugProbe);
 
 module.exports = router;

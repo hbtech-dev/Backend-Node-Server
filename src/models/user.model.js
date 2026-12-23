@@ -58,6 +58,10 @@ const userSchema = new mongoose.Schema(
       trim: true,
       default: ''
     },
+    euComplianceEmails: {
+      type: [String],
+      default: []
+    },
     telephone: {
       type: String,
       trim: true,

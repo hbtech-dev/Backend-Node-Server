@@ -6,10 +6,12 @@ const Notification = require('../models/notification.model');
 const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 const geminiService = require('../services/gemini.service');
+const emailService = require('../services/email.service');
 const {
   EU_MARKETPLACES,
   ALERT_TRIGGER_STATUSES,
   STATUS_LABELS,
+  getComplianceAlertEmails,
   normalizeListingStatus,
   triggerListingAlert,
   syncUserEuListings,
@@ -720,6 +722,91 @@ exports.getAlerts = catchAsync(async (req, res) => {
 });
 
 /**
+ * GET /api/v1/eu-compliance/email-settings
+ * Returns the user's configured "Email compliances" recipients (never falls back to login email).
+ */
+exports.getEmailSettings = catchAsync(async (req, res) => {
+  const user = await User.findById(req.user.id).select('euComplianceEmails').lean();
+  const emails = getComplianceAlertEmails(user);
+  res.status(200).json({
+    status: 'success',
+    data: { emails }
+  });
+});
+
+/**
+ * PUT /api/v1/eu-compliance/email-settings
+ * Saves single or multiple "Email compliances" addresses (comma, semicolon, or newline separated).
+ */
+exports.updateEmailSettings = catchAsync(async (req, res, next) => {
+  const rawInput = req.body?.emails;
+  let tokens = [];
+  if (Array.isArray(rawInput)) {
+    tokens = rawInput.flatMap((x) => String(x || '').split(/[\s,;]+/));
+  } else if (typeof rawInput === 'string') {
+    tokens = rawInput.split(/[\s,;]+/);
+  }
+  const cleaned = tokens.map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const invalid = cleaned.filter((e) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+  if (invalid.length > 0) {
+    return next(new AppError(`Invalid email address(es): ${invalid.join(', ')}`, 400));
+  }
+  const uniqueEmails = Array.from(new Set(cleaned));
+  await User.findByIdAndUpdate(req.user.id, { $set: { euComplianceEmails: uniqueEmails } });
+  invalidateEuComplianceCache(req.user.id);
+
+  res.status(200).json({
+    status: 'success',
+    message: uniqueEmails.length > 0
+      ? `Saved ${uniqueEmails.length} compliance email recipient(s).`
+      : 'Cleared compliance email recipients (no automatic emails will be sent).',
+    data: { emails: uniqueEmails }
+  });
+});
+
+/**
+ * POST /api/v1/eu-compliance/email-settings/test
+ * Sends a test compliance alert email ONLY to the saved "Email compliances" recipients.
+ */
+exports.sendTestComplianceEmail = catchAsync(async (req, res, next) => {
+  const user = await User.findById(req.user.id).select('euComplianceEmails').lean();
+  const recipients = getComplianceAlertEmails(user);
+  if (recipients.length === 0) {
+    return next(new AppError('Please add and save at least one email in "Email compliances" first.', 400));
+  }
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
+    return next(new AppError('SMTP email service is not configured on the server.', 500));
+  }
+  const sendRes = await emailService.sendEmail({
+    to: recipients.join(', '),
+    subject: '[EderApp EU Compliance] Test Alert Email',
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+        <div style="background: #4f46e5; color: #fff; padding: 18px 22px;">
+          <h2 style="margin: 0; font-size: 18px;">🇪🇺 EderApp EU Compliance Alert Test</h2>
+        </div>
+        <div style="padding: 20px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+          <p style="margin-top: 0;">This is a confirmation that your <strong>Email compliances</strong> alert recipients are active:</p>
+          <p style="font-family: monospace; background: #f8fafc; padding: 10px 12px; border-radius: 6px; border: 1px solid #e2e8f0;">${recipients.join(', ')}</p>
+          <p>Whenever any EU listing becomes <strong>Suspended, Rejected, or Inactive</strong>, EderApp will automatically notify only these configured email address(es).</p>
+          <p style="margin-top: 18px;">
+            <a href="https://www.ederapp.de/dashboard/eu-compliance" style="background: #4f46e5; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: bold;">Open EU Compliance Center →</a>
+          </p>
+        </div>
+      </div>
+    `
+  });
+  if (!sendRes?.success) {
+    return next(new AppError(sendRes?.error || 'Failed to send test compliance email.', 500));
+  }
+  res.status(200).json({
+    status: 'success',
+    message: `Test compliance email sent to ${recipients.join(', ')}!`,
+    data: { recipients }
+  });
+});
+
+/**
  * GET /api/v1/eu-compliance/debug-probe
  * Probes 1 connected Temu shop (optional ?region=DE) and returns raw Temu Goods & Compliance diagnostics.
  */
@@ -731,6 +818,58 @@ exports.debugProbe = catchAsync(async (req, res) => {
   const shop = (targetRegion ? shops.find((s) => String(s.region || '').toUpperCase() === targetRegion) : null) || shops[0];
   if (!shop) {
     return res.status(200).json({ status: 'success', data: { message: 'No connected Temu shop found' } });
+  }
+  if (req.query.checkSuspended === '1') {
+    const [suspRet, violRet, delRet, q2, q3, q4, q6, compAll] = await Promise.all([
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'SUSPENDED', pageSize: 20 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'VIOLATION', pageSize: 20 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'temu.local.goods.list.retrieve', { goodsSearchType: 'DELETED', pageSize: 20 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'bg.local.goods.list.query', { pageNo: 1, pageSize: 50, goodsStatusFilterType: 2 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'bg.local.goods.list.query', { pageNo: 1, pageSize: 50, goodsStatusFilterType: 3 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'bg.local.goods.list.query', { pageNo: 1, pageSize: 50, goodsStatusFilterType: 4 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'bg.local.goods.list.query', { pageNo: 1, pageSize: 50, goodsStatusFilterType: 6 }),
+      callTemuEuApi(shop.appKey, shop.appSecret, shop.accessToken, 'bg.local.compliance.goods.list.query', { pageNo: 1, pageSize: 100 })
+    ]);
+    const compList = compAll.result?.goodsList || compAll.result?.list || [];
+    const compStatusTallies = {};
+    for (const c of compList) {
+      for (const k of ['gpsrInfoList', 'certificateInfoList', 'extraTemplateInfoList', 'repInfoList', 'actualPhotoList']) {
+        for (const it of (c[k] || [])) {
+          const sk = `${k}:${it.status}`;
+          compStatusTallies[sk] = (compStatusTallies[sk] || 0) + 1;
+        }
+      }
+    }
+    const summarize = (r) => ({
+      ok: r.ok,
+      errorCode: r.errorCode,
+      errorMsg: r.errorMsg,
+      total: r.result?.total ?? (r.result?.goodsList || r.result?.list || []).length,
+      sample: (r.result?.goodsList || r.result?.list || []).slice(0, 2).map((x) => ({
+        goodsId: x.goodsId,
+        goodsStatus: x.goodsStatus,
+        goodsShowSubStatus: x.goodsShowSubStatus,
+        goodsStatusChangeType: x.goodsStatusChangeType,
+        offSaleReason: x.offSaleReason || x.violationReason || x.rejectReason || '',
+        goodsName: String(x.goodsName || '').slice(0, 50)
+      }))
+    });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        shopName: shop.shopName,
+        region: shop.region,
+        retrieveSuspended: summarize(suspRet),
+        retrieveViolation: summarize(violRet),
+        retrieveDeleted: summarize(delRet),
+        queryFilter2: summarize(q2),
+        queryFilter3: summarize(q3),
+        queryFilter4: summarize(q4),
+        queryFilter6: summarize(q6),
+        complianceTotal: compList.length,
+        complianceStatusTallies: compStatusTallies
+      }
+    });
   }
   if (req.query.raw === '1') {
     const [activeRes, inactiveRes, incompleteRes, draftRes, compRes] = await Promise.all([

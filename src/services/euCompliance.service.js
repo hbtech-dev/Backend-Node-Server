@@ -157,8 +157,26 @@ function resolveCountryFromSiteOrText(siteId, countryField) {
 }
 
 /**
- * Send instant in-app Notification (+ optional email) whenever a listing becomes
- * Suspended, Rejected, or Inactive.
+ * Return ONLY explicitly configured "Email compliances" recipients for EU Compliance alerts.
+ * NEVER falls back to user.email (e.g. edergmbh01@gmail.com) or user.contactEmail.
+ */
+function getComplianceAlertEmails(user) {
+  const raw = Array.isArray(user?.euComplianceEmails) ? user.euComplianceEmails : [];
+  const seen = new Set();
+  const valid = [];
+  for (const entry of raw) {
+    const clean = String(entry || '').trim().toLowerCase();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      valid.push(clean);
+    }
+  }
+  return valid;
+}
+
+/**
+ * Send instant in-app Notification (+ email ONLY to configured "Email compliances" recipients)
+ * whenever a listing becomes Suspended, Rejected, or Inactive.
  */
 async function triggerListingAlert(user, listing, fromStatus, toStatus, reason = '') {
   if (!user?._id || !listing) return false;
@@ -184,12 +202,12 @@ async function triggerListingAlert(user, listing, fromStatus, toStatus, reason =
     console.warn('⚠️ Failed to create EU listing alert notification:', err.message);
   }
 
-  // Also dispatch email alert if SMTP is configured and user has an email
-  const targetEmail = user.contactEmail || user.email;
-  if (targetEmail && process.env.SMTP_USER && process.env.SMTP_PASS) {
+  // Dispatch email alert ONLY to explicitly configured "Email compliances" recipients (never to login email!)
+  const complianceRecipients = getComplianceAlertEmails(user);
+  if (complianceRecipients.length > 0 && process.env.SMTP_USER && process.env.SMTP_PASS) {
     emailService
       .sendEmail({
-        to: targetEmail,
+        to: complianceRecipients.join(', '),
         subject: `[EderApp EU Alert] ${listing.country} Listing ${statusLabel}: ${listing.title.slice(0, 60)}`,
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
@@ -1123,11 +1141,11 @@ async function syncUserEuListings(user) {
       console.warn('⚠️ Failed to create consolidated EU sync alert:', err.message);
     }
 
-    const targetEmail = user.contactEmail || user.email;
-    if (targetEmail && process.env.SMTP_USER && process.env.SMTP_PASS) {
+    const complianceRecipients = getComplianceAlertEmails(user);
+    if (complianceRecipients.length > 0 && process.env.SMTP_USER && process.env.SMTP_PASS) {
       emailService
         .sendEmail({
-          to: targetEmail,
+          to: complianceRecipients.join(', '),
           subject: `[EderApp EU Alert] ${parts.join(', ')} listings across ${affectedCountries.size} EU markets`,
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
@@ -1478,6 +1496,7 @@ module.exports = {
   EU_MARKETPLACES,
   ALERT_TRIGGER_STATUSES,
   STATUS_LABELS,
+  getComplianceAlertEmails,
   normalizeListingStatus,
   triggerListingAlert,
   upsertEuListing,
