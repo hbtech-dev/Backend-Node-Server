@@ -191,6 +191,7 @@ exports.getListings = catchAsync(async (req, res) => {
       { productId: safeRegex },
       { sku: safeRegex },
       { rejectionReason: safeRegex },
+      { 'variations.skuId': safeRegex },
       { 'variations.skuCode': safeRegex },
       { 'variations.variationName': safeRegex }
     ];

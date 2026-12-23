@@ -174,6 +174,34 @@ function getComplianceAlertEmails(user) {
   return valid;
 }
 
+const EU_COUNTRY_NAME_BY_CODE = EU_MARKETPLACES.reduce((acc, m) => {
+  acc[m.code] = m.name;
+  return acc;
+}, {});
+
+function getEuCountryName(code) {
+  const iso = String(code || '').trim().toUpperCase();
+  return EU_COUNTRY_NAME_BY_CODE[iso] || iso || 'EU';
+}
+
+function escapeEmailHtml(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildListingDeepLink(listing) {
+  const baseUrl = (process.env.FRONTEND_URL || 'https://www.ederapp.de').replace(/\/+$/, '');
+  const params = new URLSearchParams();
+  if (listing?.country) params.set('country', String(listing.country).trim().toUpperCase());
+  if (listing?.productId) params.set('productId', String(listing.productId).trim());
+  if (listing?.sku) params.set('sku', String(listing.sku).trim());
+  const qs = params.toString();
+  return `${baseUrl}/dashboard/eu-compliance${qs ? `?${qs}` : ''}`;
+}
+
 /**
  * Send instant in-app Notification (+ email ONLY to configured "Email compliances" recipients)
  * whenever a listing becomes Suspended, Rejected, or Inactive.
@@ -185,11 +213,20 @@ async function triggerListingAlert(user, listing, fromStatus, toStatus, reason =
   const statusLabel = STATUS_LABELS[toStatus] || toStatus;
   const emoji = toStatus === 'suspended' ? '🚨' : toStatus === 'rejected' ? '❌' : '⚠️';
   const notifType = toStatus === 'inactive' ? 'warning' : 'error';
+  const countryCode = String(listing.country || '').toUpperCase();
+  const countryName = getEuCountryName(countryCode);
+  const countryDisplay = countryName !== countryCode ? `${countryName} (${countryCode})` : countryCode;
+  const productIdStr = String(listing.productId || '').trim();
+  const skuStr = String(listing.sku || listing.variations?.[0]?.skuCode || listing.variations?.[0]?.skuId || '').trim();
+  const titleStr = String(listing.title || 'EU Product').trim();
+  const shortTitle = titleStr.length > 60 ? `${titleStr.slice(0, 57)}...` : titleStr;
+  const deepLinkUrl = buildListingDeepLink({ country: countryCode, productId: productIdStr, sku: skuStr });
 
-  const title = `${emoji} EU Listing ${statusLabel}: [${listing.country}] ${listing.title.slice(0, 55)}`;
+  const title = `${emoji} EU Listing ${statusLabel}: [${countryName}] ${titleStr.slice(0, 55)}`;
   const reasonText = reason ? ` Reason: ${reason}` : '';
-  const fromText = fromStatus ? ` (was ${STATUS_LABELS[fromStatus] || fromStatus})` : '';
-  const message = `${listing.marketplace} listing "${listing.title}" (Product ID: ${listing.productId}${listing.sku ? `, SKU: ${listing.sku}` : ''}) in ${listing.country} changed to ${statusLabel}${fromText}.${reasonText}`;
+  const fromLabel = fromStatus ? (STATUS_LABELS[fromStatus] || fromStatus) : '';
+  const fromText = fromLabel ? ` (was ${fromLabel})` : '';
+  const message = `${listing.marketplace} listing "${titleStr}" — Country: ${countryDisplay}, ID: ${productIdStr}${skuStr ? `, SKU: ${skuStr}` : ''} changed to ${statusLabel}${fromText}.${reasonText}`;
 
   try {
     await Notification.create({
@@ -205,23 +242,49 @@ async function triggerListingAlert(user, listing, fromStatus, toStatus, reason =
   // Dispatch email alert ONLY to explicitly configured "Email compliances" recipients (never to login email!)
   const complianceRecipients = getComplianceAlertEmails(user);
   if (complianceRecipients.length > 0 && process.env.SMTP_USER && process.env.SMTP_PASS) {
+    const emailSubject = `[EderApp EU Alert] ${countryDisplay} — ${statusLabel} | ${shortTitle} | ID: ${productIdStr}${skuStr ? ` | SKU: ${skuStr}` : ''}`;
     emailService
       .sendEmail({
         to: complianceRecipients.join(', '),
-        subject: `[EderApp EU Alert] ${listing.country} Listing ${statusLabel}: ${listing.title.slice(0, 60)}`,
+        subject: emailSubject,
         html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+          <div style="font-family: Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
             <div style="background: ${toStatus === 'inactive' ? '#d97706' : '#dc2626'}; color: #fff; padding: 18px 22px;">
-              <h2 style="margin: 0; font-size: 18px;">${emoji} EU Listing ${statusLabel} (${listing.country})</h2>
+              <h2 style="margin: 0; font-size: 18px;">${emoji} EU Listing ${escapeEmailHtml(statusLabel)} — ${escapeEmailHtml(countryDisplay)}</h2>
             </div>
             <div style="padding: 20px; color: #1e293b; font-size: 14px; line-height: 1.6;">
-              <p style="margin-top: 0;"><strong>Product:</strong> ${listing.title}</p>
-              <p><strong>Marketplace / Country:</strong> ${listing.marketplace} • ${listing.country}</p>
-              <p><strong>Product ID / SKU:</strong> ${listing.productId} ${listing.sku ? `/ ${listing.sku}` : ''}</p>
-              <p><strong>Status Change:</strong> ${fromStatus || 'unknown'} → <strong>${statusLabel}</strong></p>
-              ${reason ? `<p><strong>Compliance / Rejection Reason:</strong> ${reason}</p>` : ''}
-              <p style="margin-top: 18px;">
-                <a href="https://www.ederapp.de/dashboard/eu-compliance" style="background: #4f46e5; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: bold;">Open EU Compliance Center →</a>
+              <table style="width: 100%; border-collapse: collapse; margin-bottom: 16px;">
+                <tr>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #64748b; width: 140px; vertical-align: top;"><strong>Country:</strong></td>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #0f172a;"><strong>${escapeEmailHtml(countryDisplay)}</strong> (${escapeEmailHtml(listing.marketplace || 'Temu')})</td>
+                </tr>
+                <tr>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #64748b; vertical-align: top;"><strong>Product Name:</strong></td>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #0f172a;">${escapeEmailHtml(titleStr)}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #64748b; vertical-align: top;"><strong>Product ID:</strong></td>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; font-family: monospace; color: #0f172a;">${escapeEmailHtml(productIdStr)}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #64748b; vertical-align: top;"><strong>SKU:</strong></td>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; font-family: monospace; color: #0f172a;">${escapeEmailHtml(skuStr || '-')}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9; color: #64748b; vertical-align: top;"><strong>Status:</strong></td>
+                  <td style="padding: 7px 10px; border-bottom: 1px solid #f1f5f9;">${fromLabel ? `${escapeEmailHtml(fromLabel)} → ` : ''}<strong>${escapeEmailHtml(statusLabel)}</strong></td>
+                </tr>
+                ${reason ? `
+                <tr>
+                  <td style="padding: 7px 10px; color: #64748b; vertical-align: top;"><strong>Reason:</strong></td>
+                  <td style="padding: 7px 10px; color: #b91c1c;">${escapeEmailHtml(reason)}</td>
+                </tr>` : ''}
+              </table>
+              <p style="margin: 18px 0 6px;">
+                <a href="${deepLinkUrl}" style="display: inline-block; background: #4f46e5; color: #fff; text-decoration: none; padding: 11px 20px; border-radius: 6px; font-weight: bold;">Open This Listing${skuStr ? ` (SKU: ${escapeEmailHtml(skuStr)})` : ''} →</a>
+              </p>
+              <p style="margin: 8px 0 0; font-size: 12px; color: #64748b;">
+                Direct link: <a href="${deepLinkUrl}" style="color: #4f46e5;">${escapeEmailHtml(deepLinkUrl)}</a>
               </p>
             </div>
           </div>
@@ -1143,19 +1206,71 @@ async function syncUserEuListings(user) {
 
     const complianceRecipients = getComplianceAlertEmails(user);
     if (complianceRecipients.length > 0 && process.env.SMTP_USER && process.env.SMTP_PASS) {
+      const firstCand = pendingAlerts[0];
+      const firstCountryCode = String(firstCand?.listing?.country || '').toUpperCase();
+      const firstCountryName = getEuCountryName(firstCountryCode);
+      const firstTitle = String(firstCand?.listing?.title || 'EU Listing').slice(0, 45);
+      const firstId = String(firstCand?.listing?.productId || '').trim();
+      const firstSku = String(firstCand?.listing?.sku || firstCand?.listing?.variations?.[0]?.skuCode || '').trim();
+      const remainingCount = Math.max(0, pendingAlerts.length - 1);
+
+      const summarySubject = `[EderApp EU Alert] ${firstCountryName} (${firstCountryCode}) | ${firstTitle} | ID: ${firstId}${firstSku ? ` | SKU: ${firstSku}` : ''}${remainingCount > 0 ? ` (+${remainingCount} more)` : ''}`;
+
+      const rowsHtml = pendingAlerts.slice(0, 30).map((cand) => {
+        const l = cand.listing || {};
+        const cCode = String(l.country || '').toUpperCase();
+        const cName = getEuCountryName(cCode);
+        const pId = String(l.productId || '').trim();
+        const skuVal = String(l.sku || l.variations?.[0]?.skuCode || l.variations?.[0]?.skuId || '').trim();
+        const stLabel = STATUS_LABELS[cand.toStatus] || cand.toStatus;
+        const itemUrl = buildListingDeepLink({ country: cCode, productId: pId, sku: skuVal });
+        return `
+          <tr>
+            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; white-space: nowrap;"><strong>${escapeEmailHtml(cName)}</strong> (${escapeEmailHtml(cCode)})</td>
+            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${escapeEmailHtml(String(l.title || '').slice(0, 70))}${cand.reason ? `<div style="font-size: 11px; color: #b91c1c; margin-top: 2px;">${escapeEmailHtml(cand.reason)}</div>` : ''}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-family: monospace; font-size: 12px;">${escapeEmailHtml(pId)}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-family: monospace; font-size: 12px;">${escapeEmailHtml(skuVal || '-')}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; white-space: nowrap;"><strong>${escapeEmailHtml(stLabel)}</strong></td>
+            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; white-space: nowrap;">
+              <a href="${itemUrl}" style="background: #4f46e5; color: #fff; text-decoration: none; padding: 5px 10px; border-radius: 5px; font-size: 12px;">Open →</a>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      const moreNote = pendingAlerts.length > 30
+        ? `<p style="font-size: 12px; color: #64748b;">Showing first 30 of ${pendingAlerts.length} affected listings. Open EU Compliance Center to view all.</p>`
+        : '';
+
       emailService
         .sendEmail({
           to: complianceRecipients.join(', '),
-          subject: `[EderApp EU Alert] ${parts.join(', ')} listings across ${affectedCountries.size} EU markets`,
+          subject: summarySubject,
           html: `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+            <div style="font-family: Arial, sans-serif; max-width: 780px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
               <div style="background: ${byStatus.suspended > 0 || byStatus.rejected > 0 ? '#dc2626' : '#d97706'}; color: #fff; padding: 18px 22px;">
-                <h2 style="margin: 0; font-size: 18px;">⚠️ EU Listing Compliance Summary</h2>
+                <h2 style="margin: 0; font-size: 18px;">⚠️ EU Listing Alert: ${escapeEmailHtml(parts.join(', '))} across ${affectedCountries.size} EU Market(s)</h2>
               </div>
-              <div style="padding: 20px; color: #1e293b; font-size: 14px; line-height: 1.6;">
-                <p style="margin-top: 0;">${summaryMsg}</p>
+              <div style="padding: 18px 20px; color: #1e293b; font-size: 13px; line-height: 1.5;">
+                <p style="margin-top: 0;">Click <strong>Open →</strong> on any row below to jump directly to that exact product listing & SKU in EderApp:</p>
+                <div style="overflow-x: auto;">
+                  <table style="width: 100%; border-collapse: collapse; font-size: 12px;">
+                    <thead>
+                      <tr style="background: #f8fafc; text-align: left; color: #475569;">
+                        <th style="padding: 8px; border-bottom: 2px solid #e2e8f0;">Country</th>
+                        <th style="padding: 8px; border-bottom: 2px solid #e2e8f0;">Product Name</th>
+                        <th style="padding: 8px; border-bottom: 2px solid #e2e8f0;">Product ID</th>
+                        <th style="padding: 8px; border-bottom: 2px solid #e2e8f0;">SKU</th>
+                        <th style="padding: 8px; border-bottom: 2px solid #e2e8f0;">Status</th>
+                        <th style="padding: 8px; border-bottom: 2px solid #e2e8f0;">Link</th>
+                      </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                  </table>
+                </div>
+                ${moreNote}
                 <p style="margin-top: 18px;">
-                  <a href="https://www.ederapp.de/dashboard/eu-compliance" style="background: #4f46e5; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: bold;">Open EU Compliance Center →</a>
+                  <a href="${(process.env.FRONTEND_URL || 'https://www.ederapp.de').replace(/\/+$/, '')}/dashboard/eu-compliance" style="display: inline-block; background: #4f46e5; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: bold;">Open Full EU Compliance Center →</a>
                 </p>
               </div>
             </div>
