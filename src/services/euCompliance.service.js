@@ -1040,6 +1040,8 @@ async function syncUserEuListings(user) {
               detectedAt: now
             });
           }
+        } else if (!incomingReason && existing.rejectionReason === 'Compliance review pending') {
+          setFields.rejectionReason = '';
         } else if (newStatus === 'active' && !incomingReason && existing.rejectionReason) {
           setFields.rejectionReason = '';
         }
@@ -1070,6 +1072,12 @@ async function syncUserEuListings(user) {
         console.warn('⚠️ Live EU listings bulkWrite warning:', err.message);
       });
     }
+
+    // Remove legacy generic 'Compliance review pending' placeholder issues so only real Temu rejections/violations stay open
+    await EuListing.updateMany(
+      { user: user._id, 'complianceIssues.reason': 'Compliance review pending' },
+      { $pull: { complianceIssues: { reason: 'Compliance review pending' } } }
+    ).catch(() => {});
   }
 
   // Dispatch alerts cleanly: individual instant alerts for 1-3 changes, or 1 consolidated summary alert for bulk imports
