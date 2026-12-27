@@ -74,6 +74,7 @@ async function getUserEuSummaryStats(userId, bypassCache = false) {
       $project: {
         country: { $ifNull: ['$country', 'DE'] },
         status: { $ifNull: ['$status', 'active'] },
+        lastSyncedAt: '$lastSyncedAt',
         openViolations: {
           $size: {
             $filter: {
@@ -89,7 +90,8 @@ async function getUserEuSummaryStats(userId, bypassCache = false) {
       $group: {
         _id: { country: '$country', status: '$status' },
         count: { $sum: 1 },
-        openViolations: { $sum: '$openViolations' }
+        openViolations: { $sum: '$openViolations' },
+        lastSyncedAt: { $max: '$lastSyncedAt' }
       }
     }
   ]);
@@ -102,7 +104,9 @@ async function getUserEuSummaryStats(userId, bypassCache = false) {
     inactive: 0,
     under_review: 0,
     openViolations: 0,
-    countriesActive: 0
+    countriesActive: 0,
+    lastSyncedAt: null,
+    autoSyncIntervalMs: 4 * 60 * 60 * 1000
   };
   const countryStats = {};
 
@@ -115,6 +119,9 @@ async function getUserEuSummaryStats(userId, bypassCache = false) {
     counts.total += cnt;
     if (counts[st] !== undefined) counts[st] += cnt;
     counts.openViolations += openV;
+    if (row.lastSyncedAt && (!counts.lastSyncedAt || new Date(row.lastSyncedAt) > new Date(counts.lastSyncedAt))) {
+      counts.lastSyncedAt = row.lastSyncedAt;
+    }
 
     if (!countryStats[c]) {
       countryStats[c] = { country: c, total: 0, active: 0, suspended: 0, rejected: 0, inactive: 0, under_review: 0, openViolations: 0 };

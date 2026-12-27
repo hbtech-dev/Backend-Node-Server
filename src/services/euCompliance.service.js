@@ -1567,10 +1567,11 @@ async function generateDailyReport(userId, triggerType = 'manual', dateStrInput 
 }
 
 /**
- * Lightweight background monitor: checks connected users' EU listings every 30 minutes
+ * Lightweight background monitor: checks connected users' EU listings every 4 hours
  * and refreshes today's Daily Report automatically (triggering instant notifications
  * if any listing transitions to Suspended, Rejected, or Inactive).
  */
+const EU_AUTO_SYNC_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 let euMonitorStarted = false;
 function startEuComplianceBackgroundMonitor() {
   if (euMonitorStarted) return;
@@ -1602,9 +1603,9 @@ function startEuComplianceBackgroundMonitor() {
     }
   };
 
-  // Run first background check 3 minutes after boot, then every 30 minutes
+  // Run first background check 3 minutes after boot, then every 4 hours
   setTimeout(runSweep, 3 * 60 * 1000);
-  setInterval(runSweep, 30 * 60 * 1000);
+  setInterval(runSweep, EU_AUTO_SYNC_INTERVAL_MS);
 }
 
 module.exports = {
