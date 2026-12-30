@@ -363,12 +363,15 @@ exports.createInboundShipment = catchAsync(async (req, res, next) => {
   if (!body.orderedProductName || !String(body.orderedProductName).trim()) {
     return next(new AppError('Ordered Product Name is required.', 400));
   }
+  const hasExplicitEta = Boolean(body.estDeliveryDate && String(body.estDeliveryDate).trim());
   const shipment = await InboundShipment.create({
     user: userId,
     inventoryOrderDate: body.inventoryOrderDate || '',
     shipperInventoryReceivedDate: body.shipperInventoryReceivedDate || '',
     departureDate: body.departureDate || '',
     estDeliveryDate: body.estDeliveryDate || '',
+    manualDeliveryDate: hasExplicitEta,
+    manualStatus: Boolean(body.status && body.status !== 'Ordered'),
     supplier: body.supplier || '',
     orderedProductName: String(body.orderedProductName).trim(),
     units: Number(body.units) || 0,
@@ -383,8 +386,8 @@ exports.createInboundShipment = catchAsync(async (req, res, next) => {
     notes: body.notes || ''
   });
 
-  // Automatically populate live tracking / Destination km / Delivery Date / Remaining Days for ALL shipments
-  await refreshSingleInboundShipment(shipment, req.user).catch(() => {});
+  // Automatically populate live tracking / Destination km / Delivery Date / Remaining Days while respecting user inputs
+  await refreshSingleInboundShipment(shipment, req.user, { respectManual: true }).catch(() => {});
 
   res.status(201).json({
     status: 'success',
@@ -398,6 +401,11 @@ exports.updateInboundShipment = catchAsync(async (req, res, next) => {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     return next(new AppError('Invalid shipment ID.', 400));
   }
+  const existing = await InboundShipment.findOne({ _id: id, user: userId });
+  if (!existing) {
+    return next(new AppError('Inbound shipment not found.', 404));
+  }
+
   const allowed = [
     'inventoryOrderDate', 'shipperInventoryReceivedDate', 'departureDate', 'estDeliveryDate', 'supplier',
     'orderedProductName', 'units', 'individualProductName', 'productUnits',
@@ -415,15 +423,82 @@ exports.updateInboundShipment = catchAsync(async (req, res, next) => {
       }
     }
   }
+
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  // Track explicit user edits to Delivery Date or Status so live tracking NEVER overwrites them!
+  const deliveryDateChanged =
+    req.body.estDeliveryDate !== undefined &&
+    (String(req.body.estDeliveryDate || '').trim() !== String(existing.estDeliveryDate || '').trim() ||
+      String(req.body.estDeliveryDate || '').trim() !== String(existing.liveEstDeliveryDate || '').trim());
+  const statusChanged =
+    req.body.status !== undefined &&
+    String(req.body.status || '').trim() !== String(existing.status || '').trim();
+  const trackingChanged =
+    (req.body.trackingNumber !== undefined && String(req.body.trackingNumber || '').trim() !== String(existing.trackingNumber || '').trim()) ||
+    (req.body.trackingProvider !== undefined && String(req.body.trackingProvider || '').trim() !== String(existing.trackingProvider || '').trim());
+
+  if (deliveryDateChanged) {
+    const trimmedEta = String(req.body.estDeliveryDate || '').trim();
+    if (trimmedEta) {
+      update.manualDeliveryDate = true;
+      const parsedEta = parseFlexibleDate(trimmedEta);
+      const isoEta = parsedEta ? toIsoDateStr(parsedEta) : trimmedEta;
+      update.estDeliveryDate = isoEta;
+      update.liveEstDeliveryDate = isoEta;
+      if (parsedEta) {
+        const effectiveStatus = update.status || existing.status;
+        update.liveEstDaysRemaining =
+          effectiveStatus === 'Delivered'
+            ? 0
+            : Math.max(0, Math.ceil((parsedEta.getTime() - todayStart.getTime()) / 86400000));
+      }
+    } else {
+      // User cleared Delivery Date -> allow auto calculation again
+      update.manualDeliveryDate = false;
+      update.liveEstDeliveryDate = '';
+      update.liveEstDaysRemaining = null;
+    }
+  }
+
+  if (statusChanged) {
+    update.manualStatus = true;
+    const warehouse = getWarehouseCoords(req.user);
+    if (update.status === 'Delivered') {
+      update.liveStatus = 'DELIVERED';
+      update.liveLocation = `${warehouse.name} (Delivered)`;
+      update.distanceToWarehouseKm = 0;
+      update.liveEstDaysRemaining = 0;
+    } else if (update.status === 'Ordered') {
+      update.liveStatus = 'ORDERED';
+      update.liveLocation = 'Supplier Facility, China';
+      update.distanceToWarehouseKm = 9800;
+      const etaDate = parseFlexibleDate(update.estDeliveryDate ?? existing.estDeliveryDate);
+      if (etaDate) {
+        update.liveEstDaysRemaining = Math.max(0, Math.ceil((etaDate.getTime() - todayStart.getTime()) / 86400000));
+      }
+    } else if (update.status === 'In Transit') {
+      update.liveStatus = 'IN_TRANSIT';
+      const etaDate = parseFlexibleDate(update.estDeliveryDate ?? existing.estDeliveryDate);
+      if (etaDate) {
+        update.liveEstDaysRemaining = Math.max(0, Math.ceil((etaDate.getTime() - todayStart.getTime()) / 86400000));
+      }
+    }
+  }
+
   const shipment = await InboundShipment.findOneAndUpdate(
     { _id: id, user: userId },
     { $set: update },
     { new: true, runValidators: true }
   );
-  if (!shipment) {
-    return next(new AppError('Inbound shipment not found.', 404));
+
+  // Only re-fetch external carrier tracking if tracking # / provider changed or km was never populated;
+  // ALWAYS preserve user's manually edited Delivery Date & Status!
+  if (trackingChanged || shipment.distanceToWarehouseKm === null || shipment.distanceToWarehouseKm === undefined) {
+    await refreshSingleInboundShipment(shipment, req.user, { respectManual: true }).catch(() => {});
   }
-  await refreshSingleInboundShipment(shipment, req.user).catch(() => {});
+
   res.status(200).json({
     status: 'success',
     data: { shipment }
@@ -620,11 +695,27 @@ const fetchDhlUnifiedTracking = (trackingNo, apiKey) => {
   });
 };
 
-const refreshSingleInboundShipment = async (shipment, user) => {
+const refreshSingleInboundShipment = async (shipment, user, options = {}) => {
+  const respectManual = options.respectManual !== false;
+  const keepManualEta = Boolean(respectManual && shipment.manualDeliveryDate && shipment.estDeliveryDate);
+  const keepManualStatus = Boolean(respectManual && (shipment.manualStatus || shipment.stockAdded || shipment.status === 'Delivered'));
+
   const trk = String(shipment.trackingNumber || '').trim();
   const warehouse = getWarehouseCoords(user);
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
+
+  const applyManualEtaDays = () => {
+    if (!keepManualEta) return;
+    const manualDate = parseFlexibleDate(shipment.estDeliveryDate);
+    if (manualDate) {
+      shipment.liveEstDeliveryDate = toIsoDateStr(manualDate);
+      shipment.liveEstDaysRemaining =
+        shipment.status === 'Delivered'
+          ? 0
+          : Math.max(0, Math.ceil((manualDate.getTime() - todayStart.getTime()) / 86400000));
+    }
+  };
 
   // 1. Live jh-speedy.cn tracking (when tracking # is JH... or provider is jh-speedy)
   if (isJhSpeedyTrackable(shipment)) {
@@ -650,9 +741,9 @@ const refreshSingleInboundShipment = async (shipment, user) => {
           distanceKm = 0;
           estDays = 0;
           estDateStr = latestEvent?.time ? String(latestEvent.time).slice(0, 10) : toIsoDateStr(todayStart);
-          shipment.status = 'Delivered';
+          if (!keepManualStatus) shipment.status = 'Delivered';
         } else {
-          if (rawStatus === 'IN_TRANSIT' || events.length > 1) {
+          if (!keepManualStatus && (rawStatus === 'IN_TRANSIT' || events.length > 1)) {
             shipment.status = 'In Transit';
           }
           if (detectedLoc) {
@@ -684,14 +775,22 @@ const refreshSingleInboundShipment = async (shipment, user) => {
           shipment.upsTrackingNumber = String(trkData.transferNo).trim();
         }
 
-        shipment.liveStatus = rawStatus || 'IN_TRANSIT';
-        shipment.liveLocation = detectedLoc ? detectedLoc.name : (latestEvent?.location || '');
+        shipment.liveStatus = shipment.status === 'Delivered' ? 'DELIVERED' : (rawStatus || 'IN_TRANSIT');
+        shipment.liveLocation = shipment.status === 'Delivered'
+          ? `${warehouse.name} (Delivered)`
+          : (detectedLoc ? detectedLoc.name : (latestEvent?.location || ''));
         shipment.liveEventTitle = latestEvent ? String(latestEvent.title || latestEvent.description || '').trim() : '';
         shipment.liveEventTime = latestEvent ? String(latestEvent.time || '').trim() : '';
-        shipment.distanceToWarehouseKm = distanceKm;
-        shipment.liveEstDeliveryDate = estDateStr;
-        shipment.liveEstDaysRemaining = estDays;
-        if (estDateStr) shipment.estDeliveryDate = estDateStr;
+        shipment.distanceToWarehouseKm = shipment.status === 'Delivered' ? 0 : distanceKm;
+
+        if (keepManualEta) {
+          applyManualEtaDays();
+        } else {
+          shipment.liveEstDeliveryDate = estDateStr;
+          shipment.liveEstDaysRemaining = shipment.status === 'Delivered' ? 0 : estDays;
+          if (estDateStr) shipment.estDeliveryDate = estDateStr;
+        }
+
         shipment.liveEvents = events.slice(0, 15).map((ev) => ({
           time: String(ev.time || ''),
           title: String(ev.title || ''),
@@ -718,31 +817,39 @@ const refreshSingleInboundShipment = async (shipment, user) => {
       const detectedLoc = detectLocationFromEvent({ location: locStr, title: dhlShip.status.description || '' });
       const evList = Array.isArray(dhlShip.events) ? dhlShip.events : [];
 
-      if (stCode === 'delivered') {
-        shipment.status = 'Delivered';
+      if (stCode === 'delivered' || shipment.status === 'Delivered') {
+        if (!keepManualStatus) shipment.status = 'Delivered';
         shipment.liveStatus = 'DELIVERED';
         shipment.liveLocation = locStr || `${warehouse.name} (Delivered)`;
         shipment.distanceToWarehouseKm = 0;
         shipment.liveEstDaysRemaining = 0;
-        const delivDate = parseFlexibleDate(dhlShip.status.timestamp) || todayStart;
-        shipment.liveEstDeliveryDate = toIsoDateStr(delivDate);
-        if (!shipment.estDeliveryDate) shipment.estDeliveryDate = shipment.liveEstDeliveryDate;
+        if (keepManualEta) {
+          applyManualEtaDays();
+        } else {
+          const delivDate = parseFlexibleDate(dhlShip.status.timestamp) || todayStart;
+          shipment.liveEstDeliveryDate = toIsoDateStr(delivDate);
+          if (!shipment.estDeliveryDate) shipment.estDeliveryDate = shipment.liveEstDeliveryDate;
+        }
       } else {
-        if (stCode === 'transit') shipment.status = 'In Transit';
+        if (!keepManualStatus && stCode === 'transit') shipment.status = 'In Transit';
         shipment.liveStatus = stCode.toUpperCase() || 'IN_TRANSIT';
         shipment.liveLocation = detectedLoc ? detectedLoc.name : (locStr || 'In Transit (DHL)');
         const km = detectedLoc
           ? haversineRoadKm(detectedLoc.lat, detectedLoc.lng, warehouse.lat, warehouse.lng)
           : 450;
         shipment.distanceToWarehouseKm = km;
-        const etaObj = parseFlexibleDate(dhlShip.estimatedTimeOfDelivery);
-        const days = etaObj
-          ? Math.max(0, Math.ceil((etaObj.getTime() - todayStart.getTime()) / 86400000))
-          : Math.max(1, Math.ceil(km / 400));
-        const finalEta = etaObj || new Date(todayStart.getTime() + days * 86400000);
-        shipment.liveEstDaysRemaining = days;
-        shipment.liveEstDeliveryDate = toIsoDateStr(finalEta);
-        shipment.estDeliveryDate = shipment.liveEstDeliveryDate;
+        if (keepManualEta) {
+          applyManualEtaDays();
+        } else {
+          const etaObj = parseFlexibleDate(dhlShip.estimatedTimeOfDelivery);
+          const days = etaObj
+            ? Math.max(0, Math.ceil((etaObj.getTime() - todayStart.getTime()) / 86400000))
+            : Math.max(1, Math.ceil(km / 400));
+          const finalEta = etaObj || new Date(todayStart.getTime() + days * 86400000);
+          shipment.liveEstDaysRemaining = days;
+          shipment.liveEstDeliveryDate = toIsoDateStr(finalEta);
+          shipment.estDeliveryDate = shipment.liveEstDeliveryDate;
+        }
       }
       shipment.liveEventTitle = dhlShip.status.description || dhlShip.status.status || '';
       shipment.liveEventTime = dhlShip.status.timestamp || '';
@@ -759,7 +866,8 @@ const refreshSingleInboundShipment = async (shipment, user) => {
   }
 
   // 3. Universal calculation for ALL other delivery statuses & providers (nextsls, UPS, Delivered, In Transit, Ordered)
-  // Ensures EVERY row in Tracking Inventory displays Destination km, Delivery Date, and Remaining Days!
+  // Ensures EVERY row in Tracking Inventory displays Destination km, Delivery Date, and Remaining Days
+  // while NEVER overwriting a user's manually entered Delivery Date!
   const FULL_CHINA_TO_DE_KM = 9800; // Shenzhen -> Dortmund road/rail corridor
   const statusVal = shipment.status || 'Ordered';
   const existingEta = parseFlexibleDate(shipment.estDeliveryDate);
@@ -786,12 +894,14 @@ const refreshSingleInboundShipment = async (shipment, user) => {
     }
     let remDays = Math.ceil((targetEta.getTime() - todayStart.getTime()) / 86400000);
     if (remDays < 0) {
-      // Past original estimate while still In Transit — project imminent arrival (2 days)
-      remDays = 2;
-      targetEta = new Date(todayStart.getTime() + 2 * 86400000);
+      if (keepManualEta) {
+        remDays = 0;
+      } else {
+        remDays = 2;
+        targetEta = new Date(todayStart.getTime() + 2 * 86400000);
+      }
     }
-    // Interpolate realistic remaining distance toward German warehouse based on remaining days (~380 km/day)
-    const estKm = Math.min(FULL_CHINA_TO_DE_KM, Math.max(180, Math.round(remDays * 380)));
+    const estKm = Math.min(FULL_CHINA_TO_DE_KM, Math.max(180, Math.round(Math.max(1, remDays) * 380)));
     shipment.liveStatus = 'IN_TRANSIT';
     shipment.liveLocation = remDays <= 3 ? 'EU Hub (Customs / Final Mile)' : (remDays <= 8 ? 'Eastern Europe / EU Transit' : 'International Freight Transit');
     shipment.distanceToWarehouseKm = estKm;
@@ -799,7 +909,6 @@ const refreshSingleInboundShipment = async (shipment, user) => {
     shipment.liveEstDeliveryDate = toIsoDateStr(targetEta);
     if (!shipment.estDeliveryDate) shipment.estDeliveryDate = shipment.liveEstDeliveryDate;
   } else {
-    // Ordered — awaiting supplier departure from China
     let targetEta = existingEta;
     if (!targetEta && ordDate) {
       targetEta = new Date(ordDate.getTime() + 35 * 86400000);
@@ -809,11 +918,11 @@ const refreshSingleInboundShipment = async (shipment, user) => {
     } else if (!targetEta) {
       targetEta = new Date(todayStart.getTime() + 25 * 86400000);
     }
-    const remDays = Math.max(1, Math.ceil((targetEta.getTime() - todayStart.getTime()) / 86400000));
+    const remDays = Math.max(0, Math.ceil((targetEta.getTime() - todayStart.getTime()) / 86400000));
     shipment.liveStatus = 'ORDERED';
     shipment.liveLocation = 'Supplier Facility, China';
     shipment.distanceToWarehouseKm = FULL_CHINA_TO_DE_KM;
-    shipment.liveEstDaysRemaining = remDays;
+    shipment.liveEstDaysRemaining = keepManualEta ? remDays : Math.max(1, remDays);
     shipment.liveEstDeliveryDate = toIsoDateStr(targetEta);
     if (!shipment.estDeliveryDate) shipment.estDeliveryDate = shipment.liveEstDeliveryDate;
   }
@@ -911,7 +1020,13 @@ exports.receiveInboundShipmentStock = catchAsync(async (req, res, next) => {
     });
   }
 
+  const warehouse = getWarehouseCoords(req.user);
   shipment.status = 'Delivered';
+  shipment.manualStatus = true;
+  shipment.liveStatus = 'DELIVERED';
+  shipment.liveLocation = `${warehouse.name} (Delivered)`;
+  shipment.distanceToWarehouseKm = 0;
+  shipment.liveEstDaysRemaining = 0;
   shipment.stockAdded = true;
   shipment.stockAddedAt = new Date();
   await shipment.save();

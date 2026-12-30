@@ -24,6 +24,14 @@ const inboundShipmentSchema = new mongoose.Schema(
       type: String,
       default: ''
     },
+    manualDeliveryDate: {
+      type: Boolean,
+      default: false
+    },
+    manualStatus: {
+      type: Boolean,
+      default: false
+    },
     supplier: {
       type: String,
       trim: true,
