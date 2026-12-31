@@ -2592,36 +2592,44 @@ exports.captureTemuReturnScreenshot = catchAsync(async (req, res, next) => {
 exports.testTemuApi = catchAsync(async (req, res, next) => {
   const mongoose = require('mongoose');
   const user = (mongoose.connection.readyState === 1 ? await User.findById(req.user.id) : null) || req.user;
-  const integration = (user.temuIntegrations && user.temuIntegrations.find(i => i.isConnected)) || user.temuIntegration;
+  const { type, params = {}, region, shopName } = req.body;
+  const shops = (user.temuIntegrations || []).filter(i => i.isConnected);
+  const integration =
+    (region && shops.find(i => String(i.region || '').toUpperCase() === String(region).toUpperCase())) ||
+    (shopName && shops.find(i => String(i.shopName || '') === String(shopName))) ||
+    shops[0] ||
+    user.temuIntegration;
   if (!integration) return res.status(400).json({ error: 'No connected Temu integration' });
 
-  const { type, params = {} } = req.body;
-  const temuSync = require('../services/temuSync.service');
-  
   // Use httpHelper exactly as temuSync.service.js does
   const httpFetch = require('../utils/httpHelper');
   const crypto = require('crypto');
   const url = 'https://openapi-b-eu.temu.com/openapi/router';
   const timestamp = Math.floor(Date.now() / 1000).toString();
   const payload = {
-    app_key: integration.appKey,
+    app_key: integration.appKey || user.temuIntegration?.appKey || process.env.TEMU_APP_KEY,
     access_token: integration.accessToken || '',
     timestamp,
     type,
     ...params
   };
+  const secret = String(integration.appSecret || user.temuIntegration?.appSecret || process.env.TEMU_APP_SECRET || '').trim();
   const sortedKeys = Object.keys(payload).sort();
-  const signStr = integration.appSecret + sortedKeys.map(k => `${k}${payload[k]}`).join('') + integration.appSecret;
+  const signStr = secret + sortedKeys.map(k => {
+    const v = payload[k];
+    const serialized = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+    return `${k}${serialized}`;
+  }).join('') + secret;
   const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
 
   const response = await httpFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...payload, sign }),
-    timeout: 10000
+    timeout: 15000
   });
   const data = await response.json();
-  res.status(200).json({ type, response: data });
+  res.status(200).json({ type, shop: integration.shopName || integration.region, response: data });
 });
 /**
  * One-click sync for all regional stores across Europe

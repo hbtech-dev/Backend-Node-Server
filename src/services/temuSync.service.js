@@ -46,7 +46,11 @@ const callTemuRouterAllRegions = async (appKey, appSecret, accessToken, type, pa
   };
 
   const sortedKeys = Object.keys(payload).sort();
-  const signStr = appSecret + sortedKeys.map(k => `${k}${payload[k]}`).join('') + appSecret;
+  const signStr = appSecret + sortedKeys.map(k => {
+    const v = payload[k];
+    const serialized = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+    return `${k}${serialized}`;
+  }).join('') + appSecret;
   const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
 
   const bodyData = { ...payload, sign };
@@ -210,7 +214,11 @@ const callTemuRouterRaw = async (appKey, appSecret, accessToken, type, params = 
   };
 
   const sortedKeys = Object.keys(payload).sort();
-  const signStr = appSecret + sortedKeys.map(k => `${k}${payload[k]}`).join('') + appSecret;
+  const signStr = appSecret + sortedKeys.map(k => {
+    const v = payload[k];
+    const serialized = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+    return `${k}${serialized}`;
+  }).join('') + appSecret;
   const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
 
   try {
@@ -2083,7 +2091,11 @@ const submitTemuReturnResolution = async (integration, returnDoc, action, answer
   }
 
   const sortedKeys = Object.keys(payload).sort();
-  const signStr = appSecret + sortedKeys.map(k => `${k}${payload[k]}`).join('') + appSecret;
+  const signStr = appSecret + sortedKeys.map(k => {
+    const v = payload[k];
+    const serialized = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+    return `${k}${serialized}`;
+  }).join('') + appSecret;
   const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
 
   for (const url of routerUrls) {
