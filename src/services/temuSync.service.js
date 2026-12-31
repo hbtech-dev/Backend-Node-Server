@@ -2479,12 +2479,13 @@ const fetchTemuOrderPayment = async (appKey, appSecret, accessToken, orderInput)
     itemsSubtotal = round2(itemsSubtotal);
     if (resolvedAnySku && itemsSubtotal > 0) {
       let shippingPaid = 0;
-      if (hasShippingFee === true) {
+      const shouldAddEuShipping = hasShippingFee === true || (currency === 'EUR' && itemsSubtotal < 30);
+      if (shouldAddEuShipping) {
         const shopFee = await fetchShopFreightFee(appKey, appSecret, accessToken);
         if (shopFee && shopFee > 0) {
           shippingPaid = shopFee;
         } else if (currency === 'EUR') {
-          shippingPaid = 2.99; // Standard Temu EU seller shipping fee (2.72€ + 0.27€ VAT)
+          shippingPaid = 2.99; // Standard Temu EU local shipping fee (<30€ order: 2.72€ + 0.27€ VAT)
         }
       }
       return {
@@ -2495,7 +2496,7 @@ const fetchTemuOrderPayment = async (appKey, appSecret, accessToken, orderInput)
         discountAmount: 0,
         settlementAmount: 0,
         currency,
-        hasShippingFee: Boolean(hasShippingFee),
+        hasShippingFee: shippingPaid > 0,
         items,
         priceSource: 'temu_catalog_api'
       };
