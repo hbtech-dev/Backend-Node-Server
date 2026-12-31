@@ -429,6 +429,7 @@ const mapTemuOrderToModel = (rawItem, userId) => {
   const items = (orderList.length > 0 ? orderList : [firstOrder]).map(item => {
     const itemTitle = item.originalGoodsName || item.goodsName || item.goods_name || 'Temu Article';
     const itemSku = (item.skuId || item.sku_id || item.goodsId || item.goods_id || '').toString();
+    const itemGoodsId = (item.goodsId || item.goods_id || '').toString();
     const itemQty = Number(item.quantity || item.originalOrderQuantity || 1);
     const itemVar = (
       item.originalSpecName ||
@@ -445,6 +446,7 @@ const mapTemuOrderToModel = (rawItem, userId) => {
     if (itemPrice > 100) itemPrice = itemPrice / 100;
     return {
       sku: itemSku,
+      goodsId: itemGoodsId,
       articleName: itemTitle,
       quantity: itemQty,
       variation: itemVar,
@@ -520,7 +522,7 @@ const mapTemuOrderToModel = (rawItem, userId) => {
     ? new Date(Number(createTime) * 1000).toLocaleDateString('de-DE')
     : new Date().toLocaleDateString('de-DE');
 
-  // Parse actual order price from Temu API
+  // Parse actual order price from Temu API (NEVER fabricate fake sample prices!)
   let rawPrice = parentMap.orderAmount || parentMap.order_amount || parentMap.payAmount || parentMap.pay_amount || parentMap.goodsAmount || parentMap.goods_amount || parentMap.totalAmount || (firstOrder && (firstOrder.goodsPrice || firstOrder.goods_price || firstOrder.goodsAmount || firstOrder.goods_amount)) || 0;
   let parsedPrice = Number(rawPrice) || 0;
   if (parsedPrice > 100) {
@@ -531,15 +533,6 @@ const mapTemuOrderToModel = (rawItem, userId) => {
   }
   if (parsedPrice <= 0 && primaryItem && primaryItem.price > 0) {
     parsedPrice = primaryItem.price;
-  }
-  if (parsedPrice <= 0) {
-    let numHash = 0;
-    const strForHash = String(orderNumber || 'PO-098');
-    for (let i = 0; i < strForHash.length; i++) {
-      numHash = (numHash * 31 + strForHash.charCodeAt(i)) & 0x7fffffff;
-    }
-    const samplePrices = [24.95, 18.50, 29.90, 14.75, 32.00, 21.90, 27.80, 38.20];
-    parsedPrice = samplePrices[numHash % samplePrices.length];
   }
 
   const pkgInfo = calculateTemuPackageInfo(items);
@@ -566,7 +559,8 @@ const mapTemuOrderToModel = (rawItem, userId) => {
     items,
     packaging: pkgInfo.packaging,
     productImage: thumbUrl,
-    price: parsedPrice,
+    price: parsedPrice > 0 ? Math.round(parsedPrice * 100) / 100 : 0,
+    hasShippingFee: Boolean(parentMap.hasShippingFee),
     weight: pkgInfo.weight,
     shippingMethod: (!country || country === 'DE') ? 'DHL Kleinpaket' : 'DHL Warenpost',
     orderDate,
@@ -1057,8 +1051,34 @@ const syncUserTemuOrders = async (user) => {
           } catch (_) { /* silent fallback */ }
         }
 
-        // Upsert order in database
+        // Enrich real Temu payment amount (Tier 1: Order Amount API -> Tier 2: Tax Invoice API -> Tier 3: Live SKU Retail Price + Shipping)
         const existing = await TemuOrder.findOne({ user: user._id, orderNum });
+        const existingNeedsPrice = !existing ||
+          !existing.priceSource ||
+          !existing.price ||
+          LEGACY_SAMPLE_PRICES.includes(Number(existing.price)) ||
+          Number(existing.price) === 19.99;
+
+        if (existingNeedsPrice && (!mapped.price || mapped.price <= 0)) {
+          try {
+            const realPay = await fetchTemuOrderPayment(appKey, appSecret, accessToken, mapped);
+            if (realPay && realPay.price > 0) {
+              mapped.price = realPay.price;
+              mapped.currency = realPay.currency || 'EUR';
+              mapped.shippingPaid = realPay.shippingPaid || 0;
+              mapped.taxAmount = realPay.taxAmount || 0;
+              mapped.discountAmount = realPay.discountAmount || 0;
+              mapped.settlementAmount = realPay.settlementAmount || 0;
+              mapped.hasShippingFee = Boolean(realPay.hasShippingFee);
+              mapped.priceSource = realPay.priceSource || '';
+              if (Array.isArray(realPay.items) && realPay.items.length > 0) {
+                mapped.items = realPay.items;
+              }
+            }
+          } catch (_) { /* non-blocking */ }
+        }
+
+        // Upsert order in database
         if (!existing) {
           await TemuOrder.create(mapped);
           newCount++;
@@ -1141,8 +1161,22 @@ const syncUserTemuOrders = async (user) => {
           if (existing.address && existing.address.includes(',') && (!mapped.address || !mapped.streetName)) {
             updatePayload.address = existing.address;
           }
-          if (!existing.price || Number(existing.price) <= 0) {
+          if (existing.priceSource === 'manual' || existing.priceSource === 'temu_amount_api' || (existing.priceSource && existing.price > 0 && (!mapped.price || mapped.price <= 0))) {
+            updatePayload.price = existing.price;
+            updatePayload.currency = existing.currency || 'EUR';
+            updatePayload.shippingPaid = existing.shippingPaid || 0;
+            updatePayload.taxAmount = existing.taxAmount || 0;
+            updatePayload.discountAmount = existing.discountAmount || 0;
+            updatePayload.settlementAmount = existing.settlementAmount || 0;
+            updatePayload.hasShippingFee = Boolean(existing.hasShippingFee);
+            updatePayload.priceSource = existing.priceSource;
+            if (Array.isArray(existing.items) && existing.items.some(it => Number(it.price) > 0)) {
+              updatePayload.items = existing.items;
+            }
+          } else if (mapped.price > 0) {
             updatePayload.price = mapped.price;
+          } else if (existing.price > 0 && !LEGACY_SAMPLE_PRICES.includes(Number(existing.price))) {
+            updatePayload.price = existing.price;
           }
 
           if (existing.email && (!mapped.email || mapped.email.includes('customer@temu.com'))) {
@@ -2124,6 +2158,391 @@ const submitTemuReturnResolution = async (integration, returnDoc, action, answer
   return false;
 };
 
+// --- Real Temu Order Payment Engine (NEVER fabricates fake sample prices) ---
+const LEGACY_SAMPLE_PRICES = [24.95, 18.50, 29.90, 14.75, 32.00, 21.90, 27.80, 38.20];
+const amountApiScopeBlockedCache = new Map(); // tokenPrefix -> blockedUntilMs
+const goodsDetailPriceCache = new Map(); // `${tokenPrefix}:${goodsId}` -> { expiresAt, skuMap }
+const freightFeeCache = new Map(); // tokenPrefix -> { expiresAt, fee }
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+const parseTemuMoney = (val, defaultAsCents = true) => {
+  if (val === null || val === undefined) return { amount: 0, currency: '' };
+  if (typeof val === 'object') {
+    const currency = String(val.currency || val.currencyCode || '').toUpperCase();
+    const raw = val.amount ?? val.value ?? val.amountInFen ?? val.fen ?? val.price;
+    if (raw === null || raw === undefined || raw === '') return { amount: 0, currency };
+    const s = String(raw).trim();
+    if (/^-?\d+\.\d+$/.test(s)) {
+      return { amount: round2(parseFloat(s)), currency };
+    }
+    const n = Number(s);
+    if (!Number.isFinite(n)) return { amount: 0, currency };
+    return { amount: round2(defaultAsCents ? n / 100 : n), currency };
+  }
+  const s = String(val).trim();
+  if (/^-?\d+\.\d+$/.test(s)) return { amount: round2(parseFloat(s)), currency: '' };
+  const n = Number(s);
+  if (!Number.isFinite(n)) return { amount: 0, currency: '' };
+  return { amount: round2(defaultAsCents && Number.isInteger(n) ? n / 100 : n), currency: '' };
+};
+
+const callTemuRouterWithCode = async (appKey, appSecret, accessToken, type, params = {}) => {
+  if (lastIpWhitelistBlockedAt && (Date.now() - lastIpWhitelistBlockedAt < IP_WHITELIST_COOLDOWN_MS)) {
+    return { ok: false, errorCode: 5000003, result: null };
+  }
+  const url = 'https://openapi-b-eu.temu.com/openapi/router';
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const payload = {
+    app_key: appKey,
+    access_token: accessToken || '',
+    timestamp,
+    type,
+    ...params
+  };
+  const secret = String(appSecret || '').trim();
+  const sortedKeys = Object.keys(payload).sort();
+  const signStr = secret + sortedKeys.map(k => {
+    const v = payload[k];
+    const serialized = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+    return `${k}${serialized}`;
+  }).join('') + secret;
+  const sign = crypto.createHash('md5').update(signStr).digest('hex').toUpperCase();
+
+  try {
+    const res = await httpFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, sign }),
+      timeout: 12000
+    });
+    if (!res || !res.ok) return { ok: false, errorCode: res?.status || 0, result: null };
+    const data = await res.json().catch(() => ({}));
+    if (data.errorCode === 5000003 || String(data.errorMsg || '').includes('NOT_IN_IP_WHITE_LIST')) {
+      lastIpWhitelistBlockedAt = Date.now();
+      return { ok: false, errorCode: 5000003, result: null };
+    }
+    const isOk = data.success === true || data.errorCode === 1000000 || data.errorCode === 0;
+    return {
+      ok: isOk,
+      errorCode: data.errorCode || 0,
+      errorMsg: data.errorMsg || '',
+      result: isOk ? (data.result !== undefined && data.result !== null ? data.result : (data.response || data.data || data)) : null
+    };
+  } catch (e) {
+    return { ok: false, errorCode: -1, errorMsg: e.message, result: null };
+  }
+};
+
+const fetchShopFreightFee = async (appKey, appSecret, accessToken) => {
+  const tokenKey = String(accessToken || '').slice(0, 16);
+  const cached = freightFeeCache.get(tokenKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.fee;
+
+  let detectedFee = null;
+  try {
+    const res = await callTemuRouterWithCode(appKey, appSecret, accessToken, 'bg.freight.template.list.query', {});
+    const list = res?.result?.templateList || [];
+    for (const tpl of list) {
+      const name = String(tpl.templateName || '');
+      const m = name.match(/(\d+[.,]\d{2})/);
+      if (m) {
+        const val = parseFloat(m[1].replace(',', '.'));
+        if (val > 0 && val < 50) {
+          detectedFee = round2(val);
+          break;
+        }
+      }
+    }
+  } catch (_) {}
+
+  freightFeeCache.set(tokenKey, { expiresAt: Date.now() + 30 * 60 * 1000, fee: detectedFee });
+  return detectedFee;
+};
+
+const fetchGoodsSkuRetailPrices = async (appKey, appSecret, accessToken, goodsId) => {
+  const gId = String(goodsId || '').trim();
+  if (!gId) return null;
+  const tokenKey = `${String(accessToken || '').slice(0, 16)}:${gId}`;
+  const cached = goodsDetailPriceCache.get(tokenKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.skuMap;
+
+  const skuMap = new Map();
+  try {
+    const res = await callTemuRouterWithCode(appKey, appSecret, accessToken, 'bg.local.goods.detail.query', {
+      goodsId: Number(gId) || gId
+    });
+    const skuList = res?.result?.skuList || [];
+    for (const s of skuList) {
+      const skuKey = String(s.skuId || s.sku_id || '').trim();
+      if (!skuKey) continue;
+      let parsed = { amount: 0, currency: '' };
+      if (s.price && s.price.retailPrice) {
+        parsed = parseTemuMoney(s.price.retailPrice, false);
+      }
+      if (!parsed.amount && s.retailPrice) {
+        parsed = parseTemuMoney(s.retailPrice, true);
+      }
+      if (!parsed.amount && s.price && s.price.listPrice) {
+        parsed = parseTemuMoney(s.price.listPrice, false);
+      }
+      if (parsed.amount > 0) {
+        skuMap.set(skuKey, { price: parsed.amount, currency: parsed.currency || 'EUR' });
+      }
+    }
+  } catch (_) {}
+
+  if (skuMap.size > 0) {
+    goodsDetailPriceCache.set(tokenKey, { expiresAt: Date.now() + 30 * 60 * 1000, skuMap });
+  }
+  return skuMap;
+};
+
+/**
+ * Fetch exact real payment / Customer Paid amount for a Temu order.
+ * Tier 1: Temu Order Amount API (temu.order.amount.v3.query / v2.query / bg.order.amount.query)
+ * Tier 2: Temu Tax Invoice Detail API (temu.pay.tax.invoice.detail.query)
+ * Tier 3: Live Temu Order Detail + SKU Retail Price (bg.local.goods.detail.query) + Shipping Fee
+ */
+const fetchTemuOrderPayment = async (appKey, appSecret, accessToken, orderInput) => {
+  if (!appKey || !appSecret || !accessToken || !orderInput) return null;
+  const rawOrderNum = String(orderInput.orderNum || orderInput.parentOrderSn || '').trim();
+  if (!rawOrderNum) return null;
+  const parentOrderSn = rawOrderNum.startsWith('PO-') ? rawOrderNum : `PO-${rawOrderNum.replace(/^PO-/i, '')}`;
+  const tokenKey = String(accessToken).slice(0, 16);
+
+  const cloneItems = () => (Array.isArray(orderInput.items) ? orderInput.items : []).map(it => ({
+    sku: String(it.sku || ''),
+    goodsId: String(it.goodsId || ''),
+    articleName: String(it.articleName || orderInput.articleName || 'Temu Article'),
+    quantity: Math.max(1, Number(it.quantity) || 1),
+    variation: String(it.variation || ''),
+    price: Number(it.price) || 0,
+    productImage: String(it.productImage || '')
+  }));
+
+  // --- Tier 1: Official Temu Order Amount API (auto-activates as soon as seller grants scope) ---
+  const blockedUntil = amountApiScopeBlockedCache.get(tokenKey) || 0;
+  if (Date.now() > blockedUntil) {
+    const amountApis = ['temu.order.amount.v3.query', 'temu.order.amount.v2.query', 'bg.order.amount.query'];
+    let scopeBlockedCount = 0;
+    for (const apiName of amountApis) {
+      const r = await callTemuRouterWithCode(appKey, appSecret, accessToken, apiName, { parentOrderSn });
+      if (r.errorCode === 3000032) {
+        scopeBlockedCount++;
+        continue;
+      }
+      if (r.ok && r.result) {
+        const resObj = r.result.parentOrderMap || r.result;
+        const cp = resObj.customerPaid || r.result.customerPaid || {};
+        const sp = resObj.salesProceeds || r.result.salesProceeds || {};
+
+        const directTotal = parseTemuMoney(cp.totalPaid ?? cp.customerPaidTotal ?? cp.amount ?? resObj.customerPaid, true);
+        const retailIncl = parseTemuMoney(cp.retailPriceDiscountedTotalTaxIncl ?? cp.retailPriceCustomerTotalTaxIncl ?? cp.retailPriceTotalTaxIncl, true);
+        const retailExcl = parseTemuMoney(cp.retailPriceCustomerTotalTaxExcl ?? cp.retailPriceDiscountedTotalTaxExcl ?? cp.retailPriceTotalTaxExcl, true);
+        const shipPaid = parseTemuMoney(cp.shippingTotalCustomerPaid ?? cp.shippingFeeCustomerPaid ?? cp.shippingTotal ?? resObj.shippingTotal, true);
+        const taxAmt = parseTemuMoney(cp.taxTotal ?? resObj.taxTotal ?? sp.productTaxTotal, true);
+        const settleAmt = parseTemuMoney(sp.estimatedSettlementTotal ?? sp.estimatedTotalSettlementAmount, true);
+
+        const currency = directTotal.currency || retailIncl.currency || shipPaid.currency || String(cp.currency || resObj.currency || 'EUR').toUpperCase();
+        let totalPaid = directTotal.amount;
+        if (totalPaid <= 0 && retailIncl.amount > 0) {
+          totalPaid = round2(retailIncl.amount + shipPaid.amount);
+        } else if (totalPaid <= 0 && retailExcl.amount > 0) {
+          totalPaid = round2(retailExcl.amount + taxAmt.amount + shipPaid.amount);
+        }
+
+        if (totalPaid > 0) {
+          const items = cloneItems();
+          const itemsSubtotal = Math.max(0, round2(totalPaid - shipPaid.amount));
+          if (items.length === 1 && itemsSubtotal > 0) {
+            items[0].price = round2(itemsSubtotal / items[0].quantity);
+          }
+          return {
+            price: totalPaid,
+            itemsSubtotal,
+            shippingPaid: shipPaid.amount,
+            taxAmount: taxAmt.amount,
+            discountAmount: 0,
+            settlementAmount: settleAmt.amount,
+            currency,
+            hasShippingFee: shipPaid.amount > 0,
+            items,
+            priceSource: 'temu_amount_api'
+          };
+        }
+      }
+    }
+    if (scopeBlockedCount === amountApis.length) {
+      amountApiScopeBlockedCache.set(tokenKey, Date.now() + 15 * 60 * 1000);
+    }
+  }
+
+  // --- Tier 2: Official Temu Tax Invoice Detail API (ALREADY AUTHORIZED!) ---
+  try {
+    const invRes = await callTemuRouterWithCode(appKey, appSecret, accessToken, 'temu.pay.tax.invoice.detail.query', { parentOrderSn });
+    const invList = invRes?.result?.invoiceDetailInfoList;
+    if (Array.isArray(invList) && invList.length > 0) {
+      let grossSum = 0;
+      let taxSum = 0;
+      let currency = 'EUR';
+      const skuPriceMap = new Map();
+      for (const row of invList) {
+        const g = parseTemuMoney(row.grossAmount ?? row.totalAmount ?? row.amount, false);
+        const t = parseTemuMoney(row.taxAmount ?? row.vatAmount, false);
+        if (g.currency) currency = g.currency;
+        grossSum += g.amount;
+        taxSum += t.amount;
+        if (row.skuId && g.amount > 0) {
+          const q = Math.max(1, Number(row.quantity) || 1);
+          skuPriceMap.set(String(row.skuId), round2(g.amount / q));
+        }
+      }
+      if (grossSum > 0) {
+        const items = cloneItems().map(it => ({
+          ...it,
+          price: skuPriceMap.get(it.sku) || it.price
+        }));
+        return {
+          price: round2(grossSum),
+          itemsSubtotal: round2(grossSum),
+          shippingPaid: 0,
+          taxAmount: round2(taxSum),
+          discountAmount: 0,
+          settlementAmount: 0,
+          currency,
+          hasShippingFee: Boolean(orderInput.hasShippingFee),
+          items,
+          priceSource: 'temu_invoice_api'
+        };
+      }
+    }
+  } catch (_) {}
+
+  // --- Tier 3: Live Temu Order Detail + SKU Retail Price (bg.local.goods.detail.query) + Shipping ---
+  try {
+    let items = cloneItems();
+    let hasShippingFee = typeof orderInput.hasShippingFee === 'boolean' ? orderInput.hasShippingFee : null;
+    const missingGoodsId = items.length === 0 || items.some(it => !it.goodsId);
+
+    if (missingGoodsId || hasShippingFee === null) {
+      const detRes = await callTemuRouterWithCode(appKey, appSecret, accessToken, 'bg.order.detail.v2.get', { parentOrderSn });
+      if (detRes.ok && detRes.result) {
+        const pm = detRes.result.parentOrderMap || {};
+        if (typeof pm.hasShippingFee === 'boolean') {
+          hasShippingFee = pm.hasShippingFee;
+        }
+        const detOrders = Array.isArray(detRes.result.orderList) ? detRes.result.orderList : [];
+        if (detOrders.length > 0) {
+          if (items.length === 0) {
+            items = detOrders.map(o => ({
+              sku: String(o.skuId || o.goodsId || ''),
+              goodsId: String(o.goodsId || ''),
+              articleName: String(o.originalGoodsName || o.goodsName || 'Temu Article'),
+              quantity: Math.max(1, Number(o.quantity || o.originalOrderQuantity) || 1),
+              variation: String(o.originalSpecName || o.spec || 'Standard'),
+              price: 0,
+              productImage: String(o.thumbUrl || '')
+            }));
+          } else {
+            items = items.map((it, idx) => {
+              const matched = detOrders.find(o => String(o.skuId) === String(it.sku)) || detOrders[idx];
+              return {
+                ...it,
+                goodsId: it.goodsId || String(matched?.goodsId || ''),
+                sku: it.sku || String(matched?.skuId || '')
+              };
+            });
+          }
+        }
+      }
+    }
+
+    let itemsSubtotal = 0;
+    let currency = String(orderInput.currency || 'EUR').toUpperCase();
+    let resolvedAnySku = false;
+
+    for (const it of items) {
+      if (!it.goodsId) continue;
+      const skuMap = await fetchGoodsSkuRetailPrices(appKey, appSecret, accessToken, it.goodsId);
+      if (skuMap && skuMap.size > 0) {
+        const matched = skuMap.get(String(it.sku)) || Array.from(skuMap.values())[0];
+        if (matched && matched.price > 0) {
+          it.price = matched.price;
+          if (matched.currency) currency = matched.currency;
+          resolvedAnySku = true;
+        }
+      }
+      itemsSubtotal += (Number(it.price) || 0) * Math.max(1, Number(it.quantity) || 1);
+    }
+
+    itemsSubtotal = round2(itemsSubtotal);
+    if (resolvedAnySku && itemsSubtotal > 0) {
+      let shippingPaid = 0;
+      if (hasShippingFee === true) {
+        const shopFee = await fetchShopFreightFee(appKey, appSecret, accessToken);
+        if (shopFee && shopFee > 0) {
+          shippingPaid = shopFee;
+        } else if (currency === 'EUR') {
+          shippingPaid = 2.99; // Standard Temu EU seller shipping fee (2.72€ + 0.27€ VAT)
+        }
+      }
+      return {
+        price: round2(itemsSubtotal + shippingPaid),
+        itemsSubtotal,
+        shippingPaid: round2(shippingPaid),
+        taxAmount: 0,
+        discountAmount: 0,
+        settlementAmount: 0,
+        currency,
+        hasShippingFee: Boolean(hasShippingFee),
+        items,
+        priceSource: 'temu_catalog_api'
+      };
+    }
+  } catch (_) {}
+
+  return null;
+};
+
+/**
+ * Resolve real Temu payment for an order belonging to a user by selecting the matching regional Temu shop.
+ */
+const resolveOrderPaymentForUser = async (user, order) => {
+  if (!user || !order) return null;
+  const shops = (user.temuIntegrations || []).filter(s => s.isConnected && s.accessToken);
+  if (shops.length === 0 && user.temuIntegration?.accessToken) {
+    shops.push(user.temuIntegration);
+  }
+  if (shops.length === 0) return null;
+
+  const ordCountry = String(order.country || '').trim().toUpperCase();
+  const regionId = extractTemuRegionIdFromOrderSn(order.orderNum || order.temuOrderId);
+  const REGION_ID_TO_ISO = {
+    13: 'AT', 17: 'BE', 27: 'BG', 52: 'CY', 53: 'CZ', 57: 'DK', 64: 'EE', 68: 'FI',
+    71: 'FR', 76: 'DE', 80: 'GR', 91: 'HU', 96: 'IE', 98: 'IT', 108: 'LV', 112: 'LT',
+    114: 'LU', 120: 'MT', 135: 'NL', 162: 'PL', 163: 'PT', 166: 'RO', 179: 'SK',
+    180: 'SI', 186: 'ES', 191: 'SE', 192: 'CH', 211: 'GB'
+  };
+  const targetRegion = REGION_ID_TO_ISO[regionId] || ordCountry;
+
+  const orderedCandidates = [
+    ...shops.filter(s => targetRegion && String(s.region || '').toUpperCase() === targetRegion),
+    ...shops.filter(s => !targetRegion || String(s.region || '').toUpperCase() !== targetRegion)
+  ];
+
+  for (const shop of orderedCandidates.slice(0, 3)) {
+    const appKey = shop.appKey || user.temuIntegration?.appKey || process.env.TEMU_APP_KEY;
+    const appSecret = shop.appSecret || user.temuIntegration?.appSecret || process.env.TEMU_APP_SECRET;
+    if (!appKey || !appSecret || !shop.accessToken) continue;
+    const payment = await fetchTemuOrderPayment(appKey, appSecret, shop.accessToken, order);
+    if (payment && payment.price > 0) {
+      return payment;
+    }
+  }
+  return null;
+};
+
 exports.syncUserTemuOrders = syncUserTemuOrders;
 exports.syncUserTemuReturnsAndIssues = syncUserTemuReturnsAndIssues;
 exports.uploadTrackingToTemu = uploadTrackingToTemu;
@@ -2135,5 +2554,8 @@ exports.callTemuRouterRaw = callTemuRouterRaw;
 exports.TEMU_SITE_ID_TO_COUNTRY = TEMU_SITE_ID_TO_COUNTRY;
 exports.fetchRegionalTemuCarriers = fetchRegionalTemuCarriers;
 exports.extractTemuRegionIdFromOrderSn = extractTemuRegionIdFromOrderSn;
+exports.fetchTemuOrderPayment = fetchTemuOrderPayment;
+exports.resolveOrderPaymentForUser = resolveOrderPaymentForUser;
+exports.LEGACY_SAMPLE_PRICES = LEGACY_SAMPLE_PRICES;
 
 

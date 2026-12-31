@@ -86,6 +86,7 @@ const temuOrderSchema = new mongoose.Schema(
     items: [
       {
         sku: { type: String, default: '' },
+        goodsId: { type: String, default: '' },
         articleName: { type: String, default: '' },
         quantity: { type: Number, default: 1 },
         variation: { type: String, default: '' },
@@ -99,7 +100,35 @@ const temuOrderSchema = new mongoose.Schema(
     },
     price: {
       type: Number,
-      default: 19.99
+      default: 0
+    },
+    currency: {
+      type: String,
+      default: 'EUR'
+    },
+    shippingPaid: {
+      type: Number,
+      default: 0
+    },
+    taxAmount: {
+      type: Number,
+      default: 0
+    },
+    discountAmount: {
+      type: Number,
+      default: 0
+    },
+    settlementAmount: {
+      type: Number,
+      default: 0
+    },
+    hasShippingFee: {
+      type: Boolean,
+      default: false
+    },
+    priceSource: {
+      type: String,
+      default: ''
     },
     weight: {
       type: String,

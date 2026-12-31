@@ -3167,6 +3167,40 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
     }
   }
 
+  // 4. Enrich real Temu payment / Customer Paid amount (auto-replaces legacy fake sample prices on receipt download!)
+  if (!isEbay && String(order.source || 'Temu').toLowerCase() === 'temu') {
+    try {
+      const temuSync = require('../services/temuSync.service');
+      const legacyFakes = temuSync.LEGACY_SAMPLE_PRICES || [24.95, 18.50, 29.90, 14.75, 32.00, 21.90, 27.80, 38.20];
+      const needsPaymentRefresh =
+        !order.priceSource ||
+        !order.price ||
+        Number(order.price) <= 0 ||
+        Number(order.price) === 19.99 ||
+        legacyFakes.includes(Number(order.price)) ||
+        (Array.isArray(order.items) && order.items.some((it) => !it.price || Number(it.price) <= 0));
+
+      if (needsPaymentRefresh && order.priceSource !== 'manual' && order.priceSource !== 'temu_amount_api') {
+        const fullUser = await User.findById(userId).select('temuIntegration temuIntegrations').lean() || user;
+        const payData = await temuSync.resolveOrderPaymentForUser(fullUser, order);
+        if (payData && payData.price > 0) {
+          order.price = payData.price;
+          order.currency = payData.currency || 'EUR';
+          order.shippingPaid = payData.shippingPaid || 0;
+          order.taxAmount = payData.taxAmount || 0;
+          order.discountAmount = payData.discountAmount || 0;
+          order.settlementAmount = payData.settlementAmount || 0;
+          order.hasShippingFee = Boolean(payData.hasShippingFee);
+          order.priceSource = payData.priceSource || 'temu_catalog_api';
+          if (Array.isArray(payData.items) && payData.items.length > 0) {
+            order.items = payData.items;
+          }
+          await order.save().catch(() => {});
+        }
+      }
+    } catch (_) {}
+  }
+
   res.status(200).json({
     status: 'success',
     data: {
@@ -3182,6 +3216,13 @@ exports.getOrderDeliveryStatus = catchAsync(async (req, res) => {
       orderDate: order.orderDate || null,
       createdAt: order.createdAt || null,
       shippedAt: order.shippedAt || order.trackingUploadedAt || null,
+      price: Number(order.price) || 0,
+      currency: order.currency || 'EUR',
+      shippingPaid: Number(order.shippingPaid) || 0,
+      taxAmount: Number(order.taxAmount) || 0,
+      hasShippingFee: Boolean(order.hasShippingFee),
+      priceSource: order.priceSource || '',
+      items: Array.isArray(order.items) ? order.items : [],
       isEbay,
       source
     }
